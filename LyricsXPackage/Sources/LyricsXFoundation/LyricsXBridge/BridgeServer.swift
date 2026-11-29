@@ -14,6 +14,7 @@ public final class BridgeServer: @unchecked Sendable {
     static let discoveryRequest = "LYRICSX_DISCOVER 1"
     /// 烧录 / 看 log 前发这个通知，USB 屏幕会放开串口一分钟：`notifyutil -p LyricsXBridge.usb.pause`
     public static let usbPauseNotification = "LyricsXBridge.usb.pause"
+    public static let usbResumeNotification = "LyricsXBridge.usb.resume"
 
     /// 给设定页显示用的状态
     public struct Status: Sendable, Equatable {
@@ -70,6 +71,7 @@ public final class BridgeServer: @unchecked Sendable {
     private var usbTimer: DispatchSourceTimer?
     private var usbPausedUntil = Date.distantPast
     private var usbPauseToken: Int32 = -1
+    private var usbResumeToken: Int32 = -1
     private var retryCount = 0
 
     /// 每种讯息最近的一则，新装置连上时按这个顺序补发；stopped 跟 track / lyrics / sync 互斥
@@ -447,6 +449,11 @@ public final class BridgeServer: @unchecked Sendable {
             self.usbPausedUntil = Date().addingTimeInterval(60)
             self.usbPorts.values.forEach { $0.close() }
         }
+        notify_register_dispatch(Self.usbResumeNotification, &usbResumeToken, queue) { [weak self] _ in
+            guard let self else { return }
+            self.usbPausedUntil = .distantPast
+            self.checkUSB()
+        }
     }
 
     private func stopUSB() {
@@ -454,18 +461,26 @@ public final class BridgeServer: @unchecked Sendable {
         usbTimer = nil
         notify_cancel(usbPauseToken)
         usbPauseToken = -1
+        notify_cancel(usbResumeToken)
+        usbResumeToken = -1
         usbPorts.values.forEach { $0.close() }
     }
 
-    /// 每 2 秒：打开新接上的屏幕、把太久没回应的移出列表
+    /// 每 2 秒：打开新接上的屏幕；失去回应 / 握手失败时释放串口，下次重新打开。
     private func checkUSB() {
-        for port in usbPorts.values where port.isGreeted && Date().timeIntervalSince(port.lastReceived) > 6 {
-            port.isGreeted = false
-            if clients.removeValue(forKey: ObjectIdentifier(port)) != nil { publishStatus() }
-            log("USB 屏幕没有回应：\(port.path)")
+        let now = Date()
+        var expired = Set<String>()
+        for port in usbPorts.values {
+            // 首次打开可能重启板子，给启动留下时间；已连接时沿用 6 秒心跳期限。
+            let since = port.isGreeted ? port.lastReceived : port.openedAt
+            guard now.timeIntervalSince(since) > (port.isGreeted ? 6 : 30) else { continue }
+            expired.insert(port.path)
+            log("USB 屏幕没有回应，重新连接：\(port.path)")
+            port.close()
         }
-        guard Date() >= usbPausedUntil else { return }
-        for path in BridgeSerialPort.espressifPorts() where usbPorts[path] == nil {
+        guard now >= usbPausedUntil else { return }
+        // 等取消处理器关闭旧 fd 后，下一轮才重开同一个串口。
+        for path in BridgeSerialPort.espressifPorts() where usbPorts[path] == nil && !expired.contains(path) {
             guard let port = BridgeSerialPort(path: path, queue: queue) else { continue }
             usbPorts[path] = port
             port.onLine = { [weak self, unowned port] data in self?.receive(data, from: port) }

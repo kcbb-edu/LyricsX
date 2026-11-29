@@ -14,6 +14,7 @@ final class BridgeSerialPort: @unchecked Sendable {
     private static let maxPending = 1 << 20
 
     let path: String
+    let openedAt = Date()
     /// 最近一次收到 JSON 的时间；屏幕发了 hello 之后才算「连着」
     var lastReceived = Date.distantPast
     var isGreeted = false
@@ -47,7 +48,13 @@ final class BridgeSerialPort: @unchecked Sendable {
         writeSource = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: queue)
         readSource.setEventHandler { [weak self] in self?.readAvailable() }
         writeSource.setEventHandler { [weak self] in self?.flush() }
-        readSource.setCancelHandler { Darwin.close(fd) }
+        // 两个 source 都停止使用 fd 后才关闭，避免重新打开时误用已回收的 fd。
+        let cancelled = DispatchGroup()
+        cancelled.enter()
+        cancelled.enter()
+        readSource.setCancelHandler { cancelled.leave() }
+        writeSource.setCancelHandler { cancelled.leave() }
+        cancelled.notify(queue: queue) { Darwin.close(fd) }
         readSource.resume()
     }
 
@@ -69,6 +76,7 @@ final class BridgeSerialPort: @unchecked Sendable {
     }
 
     private func flush() {
+        guard !isClosed else { return }
         while !pending.isEmpty {
             let n = pending.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
             if n > 0 {
@@ -87,6 +95,7 @@ final class BridgeSerialPort: @unchecked Sendable {
     }
 
     private func readAvailable() {
+        guard !isClosed else { return }
         var buffer = [UInt8](repeating: 0, count: 4096)
         let n = read(fd, &buffer, buffer.count)
         guard n > 0 else {

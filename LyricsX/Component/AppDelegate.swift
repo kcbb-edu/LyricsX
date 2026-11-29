@@ -40,6 +40,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, NSMenu
 
         MenuBarLyricsController.shared.statusBarMenu = statusBarMenu
         statusBarMenu.delegate = self
+        MenuLyricsSearch.shared.attach(to: statusBarMenu) // LyricsXBridge：菜单里的「其他歌詞」
 
         lyricsOffsetStepper.bind(
             .value,

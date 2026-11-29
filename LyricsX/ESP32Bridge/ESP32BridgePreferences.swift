@@ -207,14 +207,14 @@ private struct ScreenPage: View {
         VStack(alignment: .leading, spacing: 20) {
             PageTitle(info.name)
             if client.prefs.isEmpty {
-                PrefSection(title: "顯示") { Caption("更新這塊顯示器的韌體後，可以在這裡調整它的設定。") }
+                PrefSection(title: "本機 · 顯示與分屏") { Caption("更新這塊顯示器的韌體後，可以在這裡調整它的設定。") }
             } else {
                 displaySection
                 playingSection
                 backgroundSection
                 pauseSection
             }
-            PrefSection(title: "連線") {
+            PrefSection(title: "LyricsX（Mac）連線") {
                 LabeledRow("連線方式", info.isUSB ? "USB" : "Wi-Fi")
                 if !info.isUSB { LabeledRow("IP 位址", client.address) }
                 if let current = client.wifiCurrent, !current.isEmpty { LabeledRow("Wi-Fi", current) }
@@ -248,20 +248,40 @@ private struct ScreenPage: View {
     }
 
     private var displaySection: some View {
-        PrefSection(title: "顯示") {
-            PrefSlider(title: "亮度", value: client.prefs["brightness"] ?? 100, range: 10...100,
+        PrefSection(title: "本機 · 顯示與分屏") {
+            PrefSlider(title: "亮度", value: client.prefs["brightness"] ?? 100, range: 5...100,
                        icons: ("sun.min", "sun.max")) { set("brightness", $0) }
             Toggle("翻轉畫面（USB 線換邊時用）", isOn: toggle("flipped"))
+            if client.prefs["dash_auto"] != nil, client.prefs["dash_layout"] == 1, client.prefs["dash_left"] == 0, client.prefs["dash_right"] == 5 {
+                Toggle("自動調整時鐘與家居／歌詞的分屏比例", isOn: toggle("dash_auto"))
+            }
+            if client.prefs["dash_layout"] != nil {
+                Picker("基本分屏比例", selection: pref("dash_layout")) {
+                    ForEach(Array(["單區", "1:1", "左寬 2:1", "右寬 1:2"].enumerated()), id: \.offset) { index, name in
+                        Text(name).tag(index)
+                    }
+                }
+            }
+            ForEach(["dash_left", "dash_right"], id: \.self) { key in
+                if client.prefs[key] != nil && (key == "dash_left" || client.prefs["dash_layout"] != 0) {
+                    Picker(key == "dash_right" ? "右區" : ((client.prefs["dash_layout"] ?? 0) == 0 ? "主區" : "左區"), selection: pref(key)) {
+                        ForEach(Array(["本機 · 時鐘", "LyricsX · Mac 歌詞", "HA · 家居控制", "HA · HomePod 歌詞", "HA · 家居狀態", "HA · 自動家居／歌詞"].enumerated()), id: \.offset) { index, name in
+                            Text(name).tag(index)
+                                .disabled(index == 1 && (client.prefs["dash_layout"] ?? 0) != 0 && client.prefs[key == "dash_left" ? "dash_right" : "dash_left"] == 1)
+                        }
+                    }
+                }
+            }
             Caption("這些設定存在顯示器上，在顯示器的設定頁也可以改，兩邊會同步。")
         }
     }
 
     private var playingSection: some View {
-        PrefSection(title: "播放中") {
+        PrefSection(title: "LyricsX · 播放中") {
             LayoutPicker(selection: client.prefs["now_style"] ?? 0,
                          aspect: CGFloat(client.width ?? 16) / CGFloat(max(client.height ?? 9, 1))) { set("now_style", $0) }
             Divider()
-            PrefSlider(title: "字體大小", value: client.prefs["font_scale"] ?? 100, range: 70...200,
+            PrefSlider(title: "字體大小", value: client.prefs["font_scale"] ?? 100, range: 50...200,
                        icons: ("textformat.size.smaller", "textformat.size.larger")) { set("font_scale", $0) }
             PrefSlider(title: "下一句大小", value: client.prefs["next_size"] ?? 60, range: 50...100,
                        icons: ("textformat.size.smaller", "textformat.size.larger")) { set("next_size", $0) }
@@ -305,11 +325,26 @@ private struct ScreenPage: View {
             }
             .fixedSize()
             Picker("待機時鐘樣式", selection: pref("clock_face")) {
-                Text("數字").tag(0)
-                Text("大字").tag(1)
+                Text(client.prefs["clock_date"] == nil ? "數字" : "經典數字").tag(0)
+                Text(client.prefs["clock_date"] == nil ? "大字" : "雙格時分").tag(1)
+                if (client.prefs["clock_faces"] ?? 2) >= 4 {
+                    Text("簡約指針").tag(2)
+                    Text(client.prefs["clock_date"] == nil ? "自適應大字" : "滿版大字").tag(3)
+                }
             }
             .pickerStyle(.segmented)
             .fixedSize()
+            if client.prefs["clock_palette"] != nil {
+                Picker("鐘面顏色", selection: pref("clock_palette")) {
+                    ForEach(Array(["原色", "薄荷", "琥珀", "紫藤", "晴藍", "玫瑰"].enumerated()), id: \.offset) { index, name in
+                        Text(name).tag(index)
+                    }
+                    if client.prefs["clock_date"] != nil { Text("每日隨機").tag(6) }
+                }
+                if client.prefs["clock_date"] != nil {
+                    Toggle("此鐘面顯示日期", isOn: toggle("clock_date"))
+                }
+            }
             Caption("暫停後先顯示封面與時間，再變成待機時鐘。Mac 沒開或沒連線時，顯示器也會當時鐘用。")
         }
     }
