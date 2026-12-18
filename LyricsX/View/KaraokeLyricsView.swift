@@ -1,20 +1,44 @@
 import AppKit
+import LyricsXFoundation
 import SnapKit
 
 class KaraokeLyricsView: NSView {
     private let backgroundView: NSView
-    private let stackView: NSStackView
+    private let contentStackView: NSStackView
 
     @objc dynamic var isVertical = false {
         didSet {
-            stackView.orientation = isVertical ? .horizontal : .vertical
-            (isVertical ? displayLine2 : displayLine1).map { stackView.insertArrangedSubview($0, at: 0) }
+            contentStackView.orientation = isVertical ? .horizontal : .vertical
+            (isVertical ? displayLine2 : displayLine1).map { contentStackView.insertArrangedSubview($0, at: 0) }
             updateFontSize()
         }
     }
 
     @objc dynamic var drawFurigana = false
+    @objc dynamic var useSourceFurigana = true
     @objc dynamic var drawRomajin = false
+
+    @objc dynamic var isDraggable = false {
+        didSet {
+            if !isDraggable, isDragging || isShowingHandCursor {
+                isDragging = false
+                isShowingHandCursor = false
+                NSCursor.arrow.set()
+            }
+            // The hand cursor comes from the tracking area, not from cursor
+            // rects: rebuilding cursor rects lays the window out outside the
+            // line-change animation, so the box jumped to its new origin.
+            updateTrackingAreas()
+        }
+    }
+
+    private var isDragging = false
+
+    /// Whether this view set the open or closed hand. The tracking area is
+    /// rebuilt at every line change and assumes the pointer inside, so the
+    /// next move with the pointer elsewhere brings an exit this view never
+    /// entered; only a hand this view set is put back to the arrow.
+    private var isShowingHandCursor = false
 
     @objc dynamic var font = NSFont.labelFont(ofSize: 24) { didSet { updateFontSize() } }
     @objc dynamic var textColor = #colorLiteral(red: 1, green: 1, blue: 1, alpha: 1)
@@ -36,16 +60,16 @@ class KaraokeLyricsView: NSView {
     var displayLine2: KaraokeLabel?
 
     override init(frame frameRect: NSRect) {
-        self.stackView = NSStackView(frame: frameRect)
-        stackView.orientation = .vertical
-        stackView.autoresizingMask = [.width, .height]
+        self.contentStackView = NSStackView(frame: frameRect)
+        contentStackView.orientation = .vertical
+        contentStackView.autoresizingMask = [.width, .height]
         self.backgroundView = NSView() // NSVisualEffectView(frame: frameRect)
         backgroundView.autoresizingMask = [.width, .height]
         backgroundView.wantsLayer = true
         super.init(frame: frameRect)
         wantsLayer = true
         addSubview(backgroundView)
-        backgroundView.addSubview(stackView)
+        backgroundView.addSubview(contentStackView)
         backgroundView.layer?.cornerRadius = 12
     }
 
@@ -60,17 +84,18 @@ class KaraokeLyricsView: NSView {
         if isVertical {
             (insetX, insetY) = (insetY, insetX)
         }
-        stackView.snp.remakeConstraints {
+        contentStackView.snp.remakeConstraints {
             $0.edges.equalToSuperview().inset(NSEdgeInsets(top: insetY, left: insetX, bottom: insetY, right: insetX))
         }
-        stackView.spacing = font.pointSize / 3
+        contentStackView.spacing = font.pointSize / 3
         backgroundView.layer?.cornerRadius = font.pointSize / 2
     }
 
-    private func lyricsLabel(_ content: String) -> KaraokeLabel {
-        if let view = stackView.subviews.lazy.compactMap({ $0 as? KaraokeLabel }).first(where: { !stackView.arrangedSubviews.contains($0) }) {
+    private func lyricsLabel(_ content: String, sourceFurigana: LyricsLine.Attachments.RangeAttribute?) -> KaraokeLabel {
+        if let view = contentStackView.subviews.lazy.compactMap({ $0 as? KaraokeLabel }).first(where: { !contentStackView.arrangedSubviews.contains($0) }) {
             view.alphaValue = 0
             view.stringValue = content
+            view.sourceFurigana = sourceFurigana
             view.removeProgressAnimation()
             view.removeFromSuperview()
             return view
@@ -82,13 +107,29 @@ class KaraokeLyricsView: NSView {
             $0.bind(\._shadowColor, to: self, withKeyPath: \.shadowColor)
             $0.bind(\.isVertical, to: self, withKeyPath: \.isVertical)
             $0.bind(\.drawFurigana, to: self, withKeyPath: \.drawFurigana)
+            $0.bind(\.useSourceFurigana, to: self, withKeyPath: \.useSourceFurigana)
             $0.bind(\.drawRomajin, to: self, withKeyPath: \.drawRomajin)
+            $0.sourceFurigana = sourceFurigana
             $0.alphaValue = 0
         }
     }
 
-    func displayLrc(_ firstLine: String, secondLine: String = "") {
-        var toBeHide = stackView.arrangedSubviews.compactMap { $0 as? KaraokeLabel }
+    func displayLrc(
+        _ firstLine: String,
+        secondLine: String = "",
+        firstLineFurigana: LyricsLine.Attachments.RangeAttribute? = nil,
+        secondLineFurigana: LyricsLine.Attachments.RangeAttribute? = nil
+    ) {
+        // Pause/resume and timing corrections often publish the same pair.
+        // Keep their views instead of fading out and rebuilding the highlight.
+        if let first = displayLine1, first.stringValue == firstLine,
+           (displayLine2?.stringValue ?? "") == secondLine,
+           sameFurigana(first.sourceFurigana, firstLineFurigana),
+           sameFurigana(displayLine2?.sourceFurigana, secondLineFurigana) {
+            mouseTest()
+            return
+        }
+        var toBeHide = contentStackView.arrangedSubviews.compactMap { $0 as? KaraokeLabel }
         var toBeShow: [NSTextField] = []
         var shouldHideAll = false
 
@@ -98,15 +139,16 @@ class KaraokeLyricsView: NSView {
             shouldHideAll = true
         } else if toBeHide.count == 2, toBeHide[index].stringValue == firstLine {
             displayLine1 = toBeHide[index]
+            displayLine1?.sourceFurigana = firstLineFurigana
             toBeHide.remove(at: index)
         } else {
-            let label = lyricsLabel(firstLine)
+            let label = lyricsLabel(firstLine, sourceFurigana: firstLineFurigana)
             displayLine1 = label
             toBeShow.append(label)
         }
 
         if !secondLine.trimmingCharacters(in: .whitespaces).isEmpty {
-            let label = lyricsLabel(secondLine)
+            let label = lyricsLabel(secondLine, sourceFurigana: secondLineFurigana)
             displayLine2 = label
             toBeShow.append(label)
         } else {
@@ -118,16 +160,16 @@ class KaraokeLyricsView: NSView {
             context.allowsImplicitAnimation = true
             context.timingFunction = .swiftOut
             toBeHide.forEach {
-                stackView.removeArrangedSubview($0)
+                contentStackView.removeArrangedSubview($0)
                 $0.isHidden = true
                 $0.alphaValue = 0
                 $0.removeProgressAnimation()
             }
             toBeShow.forEach {
                 if isVertical {
-                    stackView.insertArrangedSubview($0, at: 0)
+                    contentStackView.insertArrangedSubview($0, at: 0)
                 } else {
-                    stackView.addArrangedSubview($0)
+                    contentStackView.addArrangedSubview($0)
                 }
                 $0.isHidden = false
                 $0.alphaValue = 1
@@ -139,14 +181,67 @@ class KaraokeLyricsView: NSView {
         })
     }
 
+    private func sameFurigana(
+        _ lhs: LyricsLine.Attachments.RangeAttribute?,
+        _ rhs: LyricsLine.Attachments.RangeAttribute?
+    ) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            return lhs.attributes.count == rhs.attributes.count
+                && zip(lhs.attributes, rhs.attributes).allSatisfy {
+                    $0.0.range == $0.1.range && $0.0.content == $0.1.content
+                }
+        default:
+            return false
+        }
+    }
+
     // MARK: - Event
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        // Keep the mouse-down target on this persistent container, not on a
+        // text field which can consume the press or be recycled mid-drag.
+        return isDraggable ? self : hit
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return isDraggable || super.acceptsFirstMouse(for: event)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if isDraggable {
+            isDragging = true
+            isShowingHandCursor = true
+            NSCursor.closedHand.set()
+        }
+        super.mouseDown(with: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        if isDragging { NSCursor.closedHand.set() }
+        super.mouseDragged(with: event)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        isDragging = false
+        if isDraggable {
+            let location = convert(event.locationInWindow, from: nil)
+            isShowingHandCursor = bounds.contains(location)
+            (isShowingHandCursor ? NSCursor.openHand : NSCursor.arrow).set()
+        }
+        super.mouseUp(with: event)
+    }
 
     private var trackingArea: NSTrackingArea?
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         trackingArea.map(removeTrackingArea)
-        if shouldHideWithMouse {
+        trackingArea = nil
+        if shouldHideWithMouse || isDraggable {
             let trackingOptions: NSTrackingArea.Options = [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .assumeInside]
             trackingArea = NSTrackingArea(rect: bounds, options: trackingOptions, owner: self)
             trackingArea.map(addTrackingArea)
@@ -165,17 +260,39 @@ class KaraokeLyricsView: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        if alphaValue != 0 {
+        if isDraggable {
+            showHandCursor(for: event)
+        } else if shouldHideWithMouse, alphaValue != 0 {
             animator().alphaValue = 0
         }
     }
 
     override func mouseEntered(with event: NSEvent) {
-        animator().alphaValue = 0
+        if isDraggable {
+            showHandCursor(for: event)
+        } else if shouldHideWithMouse {
+            animator().alphaValue = 0
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
-        animator().alphaValue = 1
+        if isDraggable {
+            if isShowingHandCursor, !isDragging {
+                isShowingHandCursor = false
+                NSCursor.arrow.set()
+            }
+        } else {
+            animator().alphaValue = 1
+        }
+    }
+
+    /// The open hand over the lyrics, the closed one while dragging; nothing
+    /// for an event that arrives with the pointer outside, as the assumed-inside
+    /// tracking area can send.
+    private func showHandCursor(for event: NSEvent) {
+        guard isDragging || bounds.contains(convert(event.locationInWindow, from: nil)) else { return }
+        isShowingHandCursor = true
+        (isDragging ? NSCursor.closedHand : NSCursor.openHand).set()
     }
 }
 

@@ -39,19 +39,33 @@ class TouchBarLyricsItem: NSCustomTouchBarItem {
             }
             return
         }
+        // The two publishers fire from different threads, so a pair can
+        // match new lyrics with the previous lyrics' line index for a moment.
+        // The pair that matches follows at once.
+        guard lyrics.lines.indices.contains(index) else {
+            return
+        }
         let line = lyrics.lines[index]
         var lyricsContent = line.content
         if let converter = ChineseConverter.shared,
            lyrics.metadata.language?.hasPrefix("zh") == true {
             lyricsContent = converter.convert(lyricsContent)
         }
+        let playbackState = selectedPlayer.playbackState
+        let trackDuration = selectedPlayer.currentTrack?.duration
+        let timeDelay = lyrics.adjustedTimeDelay
+        let position = playbackState.lyricsDisplayTime(trackDuration: trackDuration)
         DispatchQueue.main.async {
             self.lyricsTextField.stringValue = lyricsContent
             if let timetag = line.attachments.timetag {
-                let position = selectedPlayer.playbackTime
-                let timeDelay = line.lyrics?.adjustedTimeDelay ?? 0
-                let progress = timetag.tags.map { ($0.time + line.position - timeDelay - position, $0.index) }
+                var progress = timetag.tags.map { ($0.time + line.position - timeDelay - position, $0.index) }
+                if let duration = timetag.duration, duration > 0 {
+                    progress.append((duration + line.position - timeDelay - position, line.content.count))
+                }
                 self.lyricsTextField.setProgressAnimation(color: self.progressColor, progress: progress)
+                if !playbackState.isPlaying {
+                    self.lyricsTextField.pauseProgressAnimation()
+                }
             }
         }
     }

@@ -4,6 +4,12 @@
 <dict>
 	<key>DesktopLyricsEnabled</key>
 	<true/>
+	<key>MenuBarPlaybackControlsEnabled</key>
+	<true/>
+	<key>MenuBarHidesLyricsWhenPaused</key>
+	<false/>
+	<key>MenuBarKaraokeProgressEnabled</key>
+	<false/>
 	<key>HideLyricsWhenMousePassingBy</key>
 	<true/>
 	<key>DisableLyricsWhenPaused</key>
@@ -16,6 +22,8 @@
 	<integer>20</integer>
 	<key>DesktopLyricsEnableFurigana</key>
 	<false/>
+	<key>DesktopLyricsUseSourceKana</key>
+	<true/>
 	<key>DesktopLyricsFontName</key>
 	<string>Optima-Regular</string>
 	<key>DesktopLyricsFontSize</key>
@@ -25,8 +33,6 @@
 	<key>LyricsWindowFontSize</key>
 	<string>13</string>
 	<key>LyricsFilterEnabled</key>
-	<true/>
-	<key>LyricsSmartFilterEnabled</key>
 	<true/>
 	<key>LyricsFilterKeys</key>
 	<array>
@@ -74,6 +80,16 @@
 		<string>QQMusic</string>
 		<string>Spotify</string>
 	</array>
+	<key>PlayerLyricsSourceBoostEnabled</key>
+	<true/>
+	<key>UseAppleMusicLyricsWindow</key>
+	<false/>
+	<key>HighResolutionPanelArtworkEnabled</key>
+	<true/>
+	<key>StripSearchTitleBracketsEnabled</key>
+	<true/>
+	<key>WriteBackToLyricsBesideTrack</key>
+	<false/>
 	<key>NSApplicationCrashOnExceptions</key>
 	<true/>
 </dict>

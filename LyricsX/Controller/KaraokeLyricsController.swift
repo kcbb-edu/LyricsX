@@ -45,14 +45,20 @@ class KaraokeLyricsWindowController: NSWindowController {
                 .receive(on: DispatchQueue.lyricsDisplay)
                 .invoke(KaraokeLyricsWindowController.handleLyricsDisplay, weaklyOn: self)
                 .store(in: &self.cancelBag)
-            selectedPlayer.playbackStateWillChange
+            AppController.shared.publisher(for: \.lyricsOffset)
                 .signal()
+                .merge(with: PlaybackRouteLyricsOffsetController.shared.currentRouteOffsetDidChange)
                 .receive(on: DispatchQueue.lyricsDisplay)
-                .invoke(KaraokeLyricsWindowController.handleLyricsDisplay, weaklyOn: self)
+                .invoke(KaraokeLyricsWindowController.lyricsOffsetChanged, weaklyOn: self)
                 .store(in: &self.cancelBag)
-            defaults.publisher(for: [.preferBilingualLyrics, .desktopLyricsOneLineMode])
+            selectedPlayer.playbackStateWillChange
+                .receive(on: DispatchQueue.lyricsDisplay)
+                .invoke(KaraokeLyricsWindowController.playbackStateChanged, weaklyOn: self)
+                .store(in: &self.cancelBag)
+            defaults.publisher(for: Self.displayRefreshPreferenceKeys)
                 .prepend()
-                .invoke(KaraokeLyricsWindowController.handleLyricsDisplay, weaklyOn: self)
+                .receive(on: DispatchQueue.lyricsDisplay)
+                .invoke(KaraokeLyricsWindowController.displayPreferencesChanged, weaklyOn: self)
                 .store(in: &self.cancelBag)
         }
     }
@@ -69,7 +75,9 @@ class KaraokeLyricsWindowController: NSWindowController {
         lyricsView.bind(\.backgroundColor, withDefaultName: .desktopLyricsBackgroundColor)
         lyricsView.bind(\.isVertical, withDefaultName: .desktopLyricsVerticalMode, options: [.nullPlaceholder: false])
         lyricsView.bind(\.drawFurigana, withDefaultName: .desktopLyricsEnableFurigana, options: [.nullPlaceholder: false])
+        lyricsView.bind(\.useSourceFurigana, withDefaultName: .desktopLyricsUseSourceKana, options: [.nullPlaceholder: true])
         lyricsView.bind(\.drawRomajin, withDefaultName: .desktopLyricsEnableRomajin, options: [.nullPlaceholder: false])
+        lyricsView.bind(\.isDraggable, withDefaultName: .desktopLyricsDraggable, options: [.nullPlaceholder: false])
 
         let negateOption = [NSBindingOption.valueTransformerName: NSValueTransformerName.negateBooleanTransformerName]
         window?.contentView?.bind(.hidden, withDefaultName: .desktopLyricsEnabled, options: negateOption)
@@ -107,33 +115,118 @@ class KaraokeLyricsWindowController: NSWindowController {
         window?.saveFrame(usingName: KaraokeLyricsWindowController.windowFrame)
     }
 
+    // Mirrors the Cocoa bindings / observeDefaults set above. Those
+    // main-thread invalidations can tear down `inlineProgress`, so these
+    // preference publishes re-install it after the bindings settle.
+    private static let displayRefreshPreferenceKeys: [UserDefaults.DefaultsKeys] = [
+        .desktopLyricsEnabled,
+        .disableLyricsWhenPaused,
+        .preferBilingualLyrics,
+        .preferredLyricsTranslationLanguage,
+        .desktopLyricsOneLineMode,
+        .chineseConversionIndex,
+        .globalLyricsOffset,
+        .desktopLyricsVerticalMode,
+        .desktopLyricsEnableFurigana,
+        .desktopLyricsUseSourceKana,
+        .desktopLyricsEnableRomajin,
+        .desktopLyricsFontName,
+        .desktopLyricsFontSize,
+        .desktopLyricsFontNameFallback,
+        .desktopLyricsColor,
+        .desktopLyricsProgressColor,
+        .desktopLyricsShadowColor,
+        .desktopLyricsBackgroundColor,
+    ]
+
+    private var hasDisplayedLyrics = false
+    private var pendingDisplayPreferenceRefresh = false
+
+    private func playbackStateChanged(_ playbackState: PlaybackState) {
+        handleLyricsDisplay(playbackState: playbackState)
+    }
+
+    private func lyricsOffsetChanged() {
+        handleLyricsDisplay()
+    }
+
+    private func displayPreferencesChanged() {
+        guard !pendingDisplayPreferenceRefresh else { return }
+        pendingDisplayPreferenceRefresh = true
+
+        // KVO for UserDefaults and Cocoa bindings can be delivered in the same
+        // turn. Refresh after the main-thread bindings have invalidated
+        // KaraokeLabel caches so the newly installed progress animation is not
+        // immediately removed by font/color/layout updates.
+        DispatchQueue.main.async { [weak self] in
+            DispatchQueue.lyricsDisplay.async { [weak self] in
+                guard let self = self else { return }
+                self.pendingDisplayPreferenceRefresh = false
+                self.handleLyricsDisplay()
+            }
+        }
+    }
+
+    private func clearDisplayedLyricsIfNeeded() {
+        guard hasDisplayedLyrics else { return }
+        hasDisplayedLyrics = false
+        DispatchQueue.main.async {
+            self.lyricsView.displayLrc("", secondLine: "")
+        }
+    }
+
     @objc private func handleLyricsDisplay() {
+        handleLyricsDisplay(playbackState: selectedPlayer.playbackState)
+    }
+
+    // Every entry re-installs the progress animation against the
+    // incoming `playbackState`. Upstream `setPlayerState:tolerate:`
+    // already gates `playbackStateWillChange` against sub-tolerance
+    // jitter, so each publish here represents a real event worth
+    // re-anchoring (seek, buffer correction, repeat-one wrap, pause /
+    // resume). Earlier revisions kept a `DisplayKey`-based skip path
+    // with an 80ms wallclock-extrapolation threshold to suppress
+    // jitter-induced re-anchors when the upstream tolerance was 0.1s;
+    // with the wider gate that is no longer load-bearing.
+    private func handleLyricsDisplay(playbackState: PlaybackState) {
+        let isPlaying = playbackState.isPlaying
         guard defaults[.desktopLyricsEnabled],
-              !defaults[.disableLyricsWhenPaused] || selectedPlayer.playbackState.isPlaying,
+              !defaults[.disableLyricsWhenPaused] || isPlaying,
               let lyrics = AppController.shared.currentLyrics,
               let index = AppController.shared.currentLineIndex else {
-            DispatchQueue.main.async {
-                self.lyricsView.displayLrc("", secondLine: "")
-            }
+            clearDisplayedLyricsIfNeeded()
+            return
+        }
+        // The lyrics and the line index are read one after the other, and a
+        // search result can replace the lyrics on the main thread in between,
+        // leaving an index into the previous lyrics. The pair that matches
+        // follows at once, so what is on screen stays until then.
+        guard lyrics.lines.indices.contains(index) else {
             return
         }
 
+        let trackDuration = selectedPlayer.currentTrack?.duration
+        hasDisplayedLyrics = true
+
         let lrc = lyrics.lines[index]
         let next = lyrics.lines[(index + 1)...].first { $0.enabled }
+        let firstLineFurigana = lrc.attachments.furigana
 
-        let languageCode = lyrics.metadata.translationLanguages.first
+        let languageCode = lyrics.displayTranslationLanguage
 
         var firstLine = lrc.content
         var secondLine: String
+        var secondLineFurigana: LyricsLine.Attachments.RangeAttribute?
         var secondLineIsTranslation = false
         if defaults[.desktopLyricsOneLineMode] {
             secondLine = ""
         } else if defaults[.preferBilingualLyrics],
-                  let translation = lrc.attachments[.translation(languageCode: languageCode)] {
+                  let translation = lyrics.displayTranslation(for: lrc) {
             secondLine = translation
             secondLineIsTranslation = true
         } else {
             secondLine = next?.content ?? ""
+            secondLineFurigana = next?.attachments.furigana
         }
 
         if let converter = ChineseConverter.shared {
@@ -148,17 +241,44 @@ class KaraokeLyricsWindowController: NSWindowController {
             }
         }
 
+        // Capture the offset on `lyricsDisplay` so the progress animation
+        // below is computed against the same lyrics that produced `lrc`
+        // and `index`. Re-reading `AppController.shared.currentLyrics`
+        // inside the `main.async` block would race with track switching
+        // and could mix the old line with the new song's offset.
+        let timeDelay = lyrics.adjustedTimeDelay
         DispatchQueue.main.async {
-            self.lyricsView.displayLrc(firstLine, secondLine: secondLine)
+            self.lyricsView.displayLrc(
+                firstLine,
+                secondLine: secondLine,
+                firstLineFurigana: firstLineFurigana,
+                secondLineFurigana: secondLineFurigana
+            )
+            // Build the progress mask only after parent/stack constraints have
+            // given a new or reused label its current size.
+            self.window?.layoutIfNeeded()
             if let upperTextField = self.lyricsView.displayLine1,
                let timetag = lrc.attachments.timetag {
-                let position = selectedPlayer.playbackTime
-                let timeDelay = AppController.shared.currentLyrics?.adjustedTimeDelay ?? 0
-                let progress = timetag.tags.map { ($0.time + lrc.position - timeDelay - position, $0.index) }
+                // Anchor on the PlaybackState that triggered this render so the
+                // animation is not seeded from a stale `selectedPlayer.playbackTime`
+                // around repeat-one wrap or track-change boundaries.
+                let position = playbackState.lyricsDisplayTime(trackDuration: trackDuration)
+                var progress = timetag.tags.map { ($0.time + lrc.position - timeDelay - position, $0.index) }
+                // Append a final keyframe at the line's end so the last word
+                // fills progressively instead of getting stuck at its begin tag.
+                if let duration = timetag.duration, duration > 0 {
+                    progress.append((duration + lrc.position - timeDelay - position, lrc.content.count))
+                }
                 upperTextField.setProgressAnimation(color: self.lyricsView.progressColor, progress: progress)
-                if !selectedPlayer.playbackState.isPlaying {
+                if !isPlaying {
                     upperTextField.pauseProgressAnimation()
                 }
+            } else {
+                // `displayLrc` keeps the label when the same text is published
+                // again, highlight included. Lyrics switched to a version of
+                // this line without inline time tags must not keep the old
+                // version's highlight running.
+                self.lyricsView.displayLine1?.removeProgressAnimation()
             }
         }
     }
@@ -180,8 +300,14 @@ class KaraokeLyricsWindowController: NSWindowController {
     private var vecToCenter: CGVector?
 
     override func mouseDown(with event: NSEvent) {
-        let location = lyricsView.convert(event.locationInWindow, from: nil)
-        vecToCenter = CGVector(from: location, to: lyricsView.bounds.center)
+        guard defaults[.desktopLyricsDraggable], let window = window else {
+            vecToCenter = nil
+            return
+        }
+        let pointer = window.convertToScreen(CGRect(origin: event.locationInWindow, size: .zero)).origin
+        let center = lyricsView.convert(lyricsView.bounds.center, to: nil)
+        let centerInScreen = window.convertToScreen(CGRect(origin: center, size: .zero)).origin
+        vecToCenter = CGVector(from: pointer, to: centerInScreen)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -190,15 +316,17 @@ class KaraokeLyricsWindowController: NSWindowController {
               let window = window else {
             return
         }
-        let bounds = window.frame
-        var center = event.locationInWindow + vecToCenter
-        let centerInScreen = window.convertToScreen(CGRect(origin: center, size: .zero)).origin
+        let pointer = window.convertToScreen(CGRect(origin: event.locationInWindow, size: .zero)).origin
+        let centerInScreen = pointer + vecToCenter
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(centerInScreen) }),
            screen != window.screen {
             updateWindowFrame(toScreen: screen, animate: false)
-            center = window.convertFromScreen(CGRect(origin: centerInScreen, size: .zero)).origin
-            return
         }
+
+        // The window can have moved/resized when crossing displays. Use its
+        // current coordinates and retain the original pointer-to-center offset.
+        let bounds = window.frame
+        let center = window.convertFromScreen(CGRect(origin: centerInScreen, size: .zero)).origin
 
         var xFactor = (center.x / bounds.width).clamped(to: 0 ... 1)
         var yFactor = (1 - center.y / bounds.height).clamped(to: 0 ... 1)
@@ -213,11 +341,16 @@ class KaraokeLyricsWindowController: NSWindowController {
         makeConstraints()
         window.layoutIfNeeded()
     }
+
+    override func mouseUp(with event: NSEvent) {
+        vecToCenter = nil
+    }
 }
 
 extension NSScreen {
     fileprivate var isFullScreen: Bool {
-        guard let windowInfoList = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else {
+        guard let primaryScreen = NSScreen.screens.first,
+              let windowInfoList = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] else {
             return false
         }
         return !windowInfoList.contains { info in
@@ -227,7 +360,13 @@ extension NSScreen {
                   let bounds = CGRect(dictionaryRepresentation: boundsDict) else {
                 return false
             }
-            return frame.contains(bounds)
+            // Window Server uses a top-left origin; NSScreen uses a bottom-left origin.
+            // Convert around the primary screen, not this screen (which may be offset).
+            let screenBounds = CGRect(x: bounds.minX,
+                                      y: primaryScreen.frame.maxY - bounds.maxY,
+                                      width: bounds.width,
+                                      height: bounds.height)
+            return frame.contains(screenBounds)
         }
     }
 }

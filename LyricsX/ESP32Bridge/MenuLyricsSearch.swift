@@ -49,7 +49,7 @@ final class MenuLyricsSearch: NSObject {
             do {
                 // 跟自动搜索一样：先用中文名，搜不到再用原名
                 for try await lyrics in LyricsXBridgeSearch.lyrics(provider: AppController.shared.lyricsManager,
-                                                                   original: request, onRequest: { _ in }) {
+                                                                   original: request) {
                     guard let self, self.trackID == id else { return }
                     self.received(lyrics)
                 }
@@ -72,14 +72,8 @@ final class MenuLyricsSearch: NSObject {
     @objc private func useLyrics(_ sender: NSMenuItem) {
         guard let lyrics = sender.representedObject as? Lyrics,
               let track = selectedPlayer.currentTrack, track.id == trackID else { return }
-        defaults[.noSearchingTrackIds].removeAll { $0 == track.id }
-        defaults[.noSearchingAlbumNames].removeAll { $0 == (track.album ?? "") }
-        AppController.shared.searchTask?.cancel() // 自动搜索还在收结果的话，不要再盖掉选好的
-        lyrics.associateWithTrack(track)
-        AppController.shared.currentLyrics = lyrics
-        if defaults[.writeToiTunesAutomatically] {
-            AppController.shared.writeToiTunes(overwrite: true)
-        }
+        AppController.shared.searchTask?.cancel()
+        SearchLyricsViewController.apply(lyrics, to: track, candidates: results)
     }
 
     // MARK: - 菜单

@@ -26,8 +26,16 @@ extension MusicPlayerName {
     }
 }
 
+/// Each of these asks the player over Apple Events and blocks until it
+/// answers, which takes a while when Music is busy — syncing its library,
+/// showing a dialog. From the main thread that was a beach ball, so Debug
+/// builds trap on the first call from there; run them on
+/// `AppController`'s Music scripting queue or the lyrics display queue.
 extension MusicTrack {
     var lyrics: String? {
+        #if DEBUG
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        #endif
         guard let originalTrack = originalTrack,
               originalTrack.responds(to: Selector(("lyrics"))) else {
             return nil
@@ -36,17 +44,23 @@ extension MusicTrack {
     }
 
     func setLyrics(_ lyrics: String) {
+        #if DEBUG
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        #endif
         guard let originalTrack = originalTrack,
               originalTrack.responds(to: Selector(("setLyrics:"))) else {
             return
         }
         originalTrack.setValue(lyrics, forKey: "lyrics")
     }
-    
+
     var localFileURL: URL? {
         if let url = fileURL {
             return url
         }
+        #if DEBUG
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        #endif
         guard let originalTrack = originalTrack,
               originalTrack.responds(to: Selector(("location"))) else {
             return nil
@@ -77,22 +91,57 @@ extension UserDefaults {
     }
 
     var lyricsWindowFont: NSFont {
-        return NSFont(
-            name: defaults[.lyricsWindowFontName],
+        return LyricsHUDWindowConfiguration.textFont(
+            named: defaults[.lyricsWindowFontName],
             size: CGFloat(defaults[.lyricsWindowFontSize])
         )
-            ?? NSFont.labelFont(ofSize: CGFloat(defaults[.desktopLyricsFontSize]))
     }
 }
 
 extension UserDefaults {
+    var lyricsDefaultSavingDirectory: URL {
+        let userPath = String(cString: getpwuid(getuid()).pointee.pw_dir)
+        return URL(fileURLWithPath: userPath).appendingPathComponent("Music/LyricsX")
+    }
+
+    /// Reading and writing must resolve the pop-up index through the same rule,
+    /// so both go through `LyricsSavingLocation`.
     func lyricsSavingPath() -> (URL, security: Bool) {
-        if self[.lyricsSavingPathPopUpIndex] != 0, let path = lyricsCustomSavingPath {
+        let location = LyricsSavingLocation(popUpIndex: self[.lyricsSavingPathPopUpIndex])
+        if location == .customDirectory, let path = lyricsCustomSavingPath {
             return (path, true)
-        } else {
-            let userPath = String(cString: getpwuid(getuid()).pointee.pw_dir)
-            return (URL(fileURLWithPath: userPath).appendingPathComponent("Music/LyricsX"), false)
         }
+        return (lyricsDefaultSavingDirectory, false)
+    }
+
+    func lyricsSavingDestination(
+        title: String?,
+        artist: String?
+    ) -> LyricsStorageDestination? {
+        return LyricsStoragePolicy.destination(
+            locationRawValue: self[.lyricsSavingPathPopUpIndex],
+            title: title,
+            artist: artist,
+            defaultDirectoryURL: lyricsDefaultSavingDirectory,
+            customDirectoryURL: lyricsCustomSavingPath
+        )
+    }
+
+    func lyricsPersistRewritesFileInPlace(_ fileURL: URL) -> Bool {
+        return LyricsStoragePolicy.rewritesFileInPlace(
+            localURL: fileURL,
+            allowUnmanagedLocalWriteBack: self[.writeBackToLyricsBesideTrack],
+            defaultDirectoryURL: lyricsDefaultSavingDirectory,
+            customDirectoryURL: lyricsCustomSavingPath
+        )
+    }
+
+    func lyricsSecurityScopedDirectory(containing fileURL: URL) -> URL? {
+        guard let directoryURL = lyricsCustomSavingPath,
+              LyricsStoragePolicy.contains(fileURL, in: directoryURL) else {
+            return nil
+        }
+        return directoryURL
     }
 
     var lyricsCustomSavingPath: URL? {
@@ -107,8 +156,12 @@ extension UserDefaults {
                     options: [.withSecurityScope],
                     bookmarkDataIsStale: &bookmarkDataIsStale
                 )
-                guard bookmarkDataIsStale == false else {
-                    return nil
+                // A bookmark goes stale when the directory is moved or
+                // renamed, and still resolves to where it went. Dropping it
+                // sent the library back to ~/Music/LyricsX without a word, so
+                // the lyrics already saved were never read again.
+                if bookmarkDataIsStale {
+                    renewLyricsCustomSavingPathBookmark(for: url)
                 }
                 return url
             } catch {
@@ -120,6 +173,22 @@ extension UserDefaults {
             self[.lyricsCustomSavingPathBookmark] = try? newValue?.bookmarkData(options: [.withSecurityScope])
         }
     }
+
+    /// Replaces a stale bookmark with one for where the directory is now.
+    /// When that fails the stale one stays: it still resolves, whereas
+    /// writing `nil` would forget the directory.
+    private func renewLyricsCustomSavingPathBookmark(for directoryURL: URL) {
+        let didStartAccess = directoryURL.startAccessingSecurityScopedResource()
+        defer {
+            if didStartAccess {
+                directoryURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard let renewedBookmark = try? directoryURL.bookmarkData(options: [.withSecurityScope]) else {
+            return
+        }
+        self[.lyricsCustomSavingPathBookmark] = renewedBookmark
+    }
 }
 
 extension Lyrics {
@@ -128,51 +197,72 @@ extension Lyrics {
         metadata.artist = track.artist
     }
 
-    var fileName: String? {
-        guard let title = metadata.title?.replacingOccurrences(of: "/", with: ":"),
-              let artist = metadata.artist?.replacingOccurrences(of: "/", with: ":") else {
-            return nil
-        }
-        return "\(title) - \(artist).lrcx"
+    /// The file `persist()` writes these lyrics to: their own file when that
+    /// is rewritten in place, the library file for their title and artist
+    /// otherwise — including lyrics embedded in a track, and lyrics read from
+    /// beside it while write-back is off, which the lookup then never reads
+    /// back from there.
+    var persistDestination: LyricsStorageDestination? {
+        LyricsStoragePolicy.persistDestination(
+            localURL: metadata.localURL,
+            allowUnmanagedLocalWriteBack: defaults[.writeBackToLyricsBesideTrack],
+            defaultDirectoryURL: defaults.lyricsDefaultSavingDirectory,
+            customDirectoryURL: defaults.lyricsCustomSavingPath,
+            libraryDestination: defaults.lyricsSavingDestination(
+                title: metadata.title,
+                artist: metadata.artist
+            )
+        )
     }
 
-    func persist() {
-        let (url, security) = defaults.lyricsSavingPath()
-        if security {
-            guard url.startAccessingSecurityScopedResource() else {
-                return
+    @discardableResult
+    func persist() -> Bool {
+        // Lyrics are written on the lyrics display queue only, where
+        // `AppController.currentLyrics` changes; a write from any other queue
+        // can race one from there over the same file and metadata. There is no
+        // test target for the app to keep a regression test in, so Debug builds
+        // trap on the first call from the wrong queue instead (see
+        // ReviewDecisions.md).
+        #if DEBUG
+        dispatchPrecondition(condition: .onQueue(.lyricsDisplay))
+        #endif
+        guard let destination = persistDestination else {
+            return false
+        }
+
+        let securityURL = destination.securityScopedDirectoryURL
+        if let securityURL {
+            guard securityURL.startAccessingSecurityScopedResource() else {
+                return false
             }
         }
         defer {
-            if security {
-                url.stopAccessingSecurityScopedResource()
+            if let securityURL {
+                securityURL.stopAccessingSecurityScopedResource()
             }
         }
+
+        let fileURL = destination.fileURL
+        let directoryURL = fileURL.deletingLastPathComponent()
         let fileManager = FileManager.default
 
         do {
             var isDir: ObjCBool = false
-            if fileManager.fileExists(atPath: url.path, isDirectory: &isDir) {
-                if !isDir.boolValue {
-                    return
+            if fileManager.fileExists(atPath: directoryURL.path, isDirectory: &isDir) {
+                guard isDir.boolValue else {
+                    return false
                 }
             } else {
-                try fileManager.createDirectory(at: url, withIntermediateDirectories: true, attributes: nil)
+                try fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true, attributes: nil)
             }
 
-            guard let lrcFileURL = fileName.map(url.appendingPathComponent) else {
-                return
-            }
-
-            if fileManager.fileExists(atPath: lrcFileURL.path) {
-                try fileManager.removeItem(at: lrcFileURL)
-            }
-            try description.write(to: lrcFileURL, atomically: true, encoding: .utf8)
-            metadata.localURL = lrcFileURL
+            try Data(description.utf8).write(to: fileURL, options: .atomic)
+            metadata.localURL = fileURL
             metadata.needsPersist = false
+            return true
         } catch {
             log(error.localizedDescription)
-            return
+            return false
         }
     }
 }
@@ -201,14 +291,23 @@ extension NSPredicate {
 }
 
 extension Lyrics {
+    /// Hides the lines that match the Filter pane's keywords, unless its
+    /// "Enable lyrics filter" switch is off. The check went missing in 2017
+    /// (`f4bad0b5`), which left the switch doing nothing.
     func filtrate() {
+        guard defaults[.lyricsFilterEnabled] else {
+            return
+        }
         filtrate(isIncluded: NSPredicate.lyricsPredicate)
     }
 }
 
 extension Lyrics {
+    /// The lyrics' own offset, plus the global one, plus the one set for the
+    /// player and output device playing now — all in milliseconds, a
+    /// positive offset showing the lyrics earlier.
     var adjustedOffset: Int {
-        return offset + defaults[.globalLyricsOffset]
+        return offset + defaults[.globalLyricsOffset] + PlaybackRouteLyricsOffsetController.shared.currentRouteOffset
     }
 
     var adjustedTimeDelay: TimeInterval {

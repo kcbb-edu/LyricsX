@@ -81,6 +81,9 @@ final class ESP32Bridge: @unchecked Sendable {
         AppController.shared.publisher(for: \.lyricsOffset)
             .dropFirst()
             .removeDuplicates()
+            .map { _ in () }
+            .merge(with: defaults.publisher(for: [.globalLyricsOffset]).signal(),
+                   PlaybackRouteLyricsOffsetController.shared.currentRouteOffsetDidChange)
             .receive(on: queue)
             .sink { [weak self] _ in self?.lyricsChanged(AppController.shared.currentLyrics) }
             .store(in: &cancelBag)
@@ -318,11 +321,10 @@ final class ESP32Bridge: @unchecked Sendable {
 
 enum LyricsXBridgeSearch {
     /// 代替 `provider.lyrics(for: request)`。
-    /// 每换一个搜索条件就先呼叫 `onRequest`，让 AppController 更新 `searchRequest`（它用来比对收到的歌词）。
+    /// 派生请求沿用原请求的 id，AppController 以此辨认同一次搜索。
     static func lyrics(
         provider: LyricsProvider,
-        original: LyricsSearchRequest,
-        onRequest: @escaping @MainActor (LyricsSearchRequest) -> Void
+        original: LyricsSearchRequest
     ) -> AsyncThrowingStream<Lyrics, Error> {
         AsyncThrowingStream { continuation in
             let task = Task { @MainActor in
@@ -332,15 +334,13 @@ enum LyricsXBridgeSearch {
                        let resolved = await TrackNameResolver.shared.resolve(
                            title: title, artist: artist, duration: original.duration
                        ) {
-                        var chinese = original
-                        chinese.searchTerm = .info(title: resolved.title, artist: resolved.artist)
+                        let chinese = original.derived(searchTerm: .info(title: resolved.title, artist: resolved.artist))
                         requests.insert(chinese, at: 0)
                         NSLog("[LyricsXBridge] 用中文名搜索：%@ - %@（原名 %@ - %@）",
                               resolved.title, resolved.artist, title, artist)
                     }
                     for request in requests {
                         try Task.checkCancellation()
-                        onRequest(request)
                         var found = false
                         for try await lyrics in provider.lyrics(for: request) {
                             found = true

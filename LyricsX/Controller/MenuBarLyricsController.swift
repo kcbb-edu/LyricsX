@@ -1,4 +1,5 @@
 import AppKit
+import SnapKit
 import Combine
 import GenericID
 import LyricsXFoundation
@@ -6,9 +7,11 @@ import MusicPlayer
 import OpenCC
 import SwiftCF
 import AccessibilityExt
+import OSLog
 import MarqueeLabel
+import UIFoundation
 
-class MenuBarLyricsController {
+final class MenuBarLyricsController {
     static let shared = MenuBarLyricsController()
 
     var statusBarMenu: NSMenu? {
@@ -20,9 +23,71 @@ class MenuBarLyricsController {
     private var iconStatusItem: NSStatusItem?
     private var lyricStatusItem: NSStatusItem?
     private var buttonImage = #imageLiteral(resourceName: "status_bar_icon")
-    private var buttonlength: CGFloat = 30
 
-    private let marqueeLabel = MarqueeLabel(frame: .init(x: 0, y: 0, width: 183, height: 22))
+    /// `MenuBarMarqueeLabel` from macOS 26 on, where the menu bar shows the
+    /// item through snapshots and an `NSTextField` in it keeps them coming
+    /// forever; MarqueeLabel's text field before that, where it is fine.
+    private let marqueeLabel: MenuBarLyricsMarquee = {
+        if #available(macOS 26, *) {
+            return MenuBarMarqueeLabel(frame: .zero)
+        }
+        return MarqueeLabel(frame: .zero)
+    }()
+
+    private let previousButton = MenuBarControlButton()
+    private let playPauseButton = MenuBarControlButton()
+    private let nextButton = MenuBarControlButton()
+
+    private static let controlButtonSize: CGFloat = 24
+    private static let lyricsToControlsGap: CGFloat = 6
+    private static let lyricsWidth: CGFloat = 183
+    private static let lyricsHeight: CGFloat = 24
+
+    private lazy var contentStackView = HStackView(
+        distribution: .fill,
+        alignment: .center,
+        spacing: 4
+    ) {
+        // `.box` is generic over the view's own type, so it needs the view,
+        // not the protocol it is reached through.
+        (marqueeLabel as NSView)
+            .box
+            .size(width: MenuBarLyricsController.lyricsWidth, height: MenuBarLyricsController.lyricsHeight)
+            .stackView
+            .customSpacing(MenuBarLyricsController.lyricsToControlsGap)
+        previousButton
+            .box
+            .size(MenuBarLyricsController.controlButtonSize)
+        playPauseButton
+            .box
+            .size(MenuBarLyricsController.controlButtonSize)
+        nextButton
+            .box
+            .size(MenuBarLyricsController.controlButtonSize)
+    }
+
+    private static let previousImage = NSImage(
+        systemSymbolName: "backward.end.fill",
+        accessibilityDescription: NSLocalizedString("Previous Track", comment: "Menu bar playback previous button")
+    )
+    private static let nextImage = NSImage(
+        systemSymbolName: "forward.end.fill",
+        accessibilityDescription: NSLocalizedString("Next Track", comment: "Menu bar playback next button")
+    )
+    private static let playImage = NSImage(
+        systemSymbolName: "play.fill",
+        accessibilityDescription: NSLocalizedString("Play", comment: "Menu bar playback play button")
+    )
+    private static let pauseImage = NSImage(
+        systemSymbolName: "pause.fill",
+        accessibilityDescription: NSLocalizedString("Pause", comment: "Menu bar playback pause button")
+    )
+
+    private var controlsVisible: Bool {
+        !defaults[.hideMenuBarItems]
+            && defaults[.menuBarLyricsEnabled]
+            && defaults[.menuBarPlaybackControlsEnabled]
+    }
 
     private var lastDisplayMode: DisplayMode?
 
@@ -33,17 +98,47 @@ class MenuBarLyricsController {
 
     private static let defaultLyric = "LyricsX"
 
-    private var screenLyrics: (lyrics: String, duration: TimeInterval) = (MenuBarLyricsController.defaultLyric, 2) {
+    /// A line's karaoke timing, and the offset of the lyrics it came from
+    /// when it was shown.
+    private struct KaraokeProgress: Equatable {
+        let timing: KaraokeLineTiming
+        /// `Lyrics.adjustedTimeDelay`: playback position plus this is the
+        /// lyrics time the timing is in.
+        let timeDelay: TimeInterval
+    }
+
+    private typealias ScreenLyrics = (lyrics: String, duration: TimeInterval, karaokeProgress: KaraokeProgress?)
+
+    private static let placeholderScreenLyrics: ScreenLyrics = (MenuBarLyricsController.defaultLyric, 2, nil)
+
+    /// The line to show. Read and written on `DispatchQueue.lyricsDisplay`.
+    private var screenLyrics: ScreenLyrics = MenuBarLyricsController.placeholderScreenLyrics {
         didSet {
+            let screenLyricsToDisplay = screenLyrics
             DispatchQueue.main.async {
+                self.displayedScreenLyrics = screenLyricsToDisplay
                 self.updateStatusItems()
             }
         }
     }
 
+    /// `screenLyrics` as last handed to the main queue, which shows it. The
+    /// main queue reads only this: reading `screenLyrics` there raced the
+    /// lyrics display queue's writes, and could pair one line's text with
+    /// the next line's karaoke timing.
+    private var displayedScreenLyrics: ScreenLyrics = MenuBarLyricsController.placeholderScreenLyrics
+
+    /// The lyrics on screen and the line playback is at, as last published.
+    /// Kept to show the line again when playback resumes. Read and written on
+    /// `DispatchQueue.lyricsDisplay`.
+    private var latestLyricsEvent: (lyrics: Lyrics?, index: Int?) = (nil, nil)
+
     private var cancelBag = Set<AnyCancellable>()
 
     private init() {
+        setupControlButtons()
+        updatePlayPauseIcon()
+        updateButtonsEnabledState()
         if !defaults[.hideMenuBarItems] {
             updateStatusItems()
         }
@@ -57,25 +152,196 @@ class MenuBarLyricsController {
             .signal()
             .invoke(MenuBarLyricsController.updateStatusItems, weaklyOn: self)
             .store(in: &cancelBag)
-        defaults.publisher(for: [.menuBarLyricsEnabled, .combinedMenubarLyrics, .hideMenuBarItems])
+        defaults.publisher(for: [
+            .menuBarLyricsEnabled,
+            .combinedMenubarLyrics,
+            .hideMenuBarItems,
+            .menuBarPlaybackControlsEnabled,
+        ])
             .prepend()
             .invoke(MenuBarLyricsController.updateStatusItems, weaklyOn: self)
             .store(in: &cancelBag)
+        selectedPlayer.playbackStateWillChange
+            .signal()
+            .receive(on: DispatchQueue.main)
+            .invoke(MenuBarLyricsController.updatePlayPauseIcon, weaklyOn: self)
+            .store(in: &cancelBag)
+        defaults.publisher(for: [.menuBarLyricsScrollFramesPerSecond])
+            .prepend()
+            .receive(on: DispatchQueue.main)
+            .invoke(MenuBarLyricsController.updateScrollFrameRate, weaklyOn: self)
+            .store(in: &cancelBag)
+        defaults.publisher(for: [.menuBarKaraokeProgressColor])
+            .prepend()
+            .receive(on: DispatchQueue.main)
+            .invoke(MenuBarLyricsController.updateKaraokeProgressColor, weaklyOn: self)
+            .store(in: &cancelBag)
+        marqueeLabel.setPlaybackPaused(!selectedPlayer.playbackState.isPlaying)
+        selectedPlayer.playbackStateWillChange
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] playbackState in
+                self?.marqueeLabel.setPlaybackPaused(!playbackState.isPlaying)
+                // A pause, a resume or a jump: the progress goes on from
+                // where playback is now.
+                self?.updateKaraokeProgress(playbackState: playbackState)
+            }
+            .store(in: &cancelBag)
+        // "Hide menu bar lyrics when paused" has to act on the pause itself,
+        // which moves neither the lyrics nor the line.
+        selectedPlayer.playbackStateWillChange
+            .receive(on: DispatchQueue.lyricsDisplay)
+            .sink { [weak self] playbackState in
+                self?.showLyricsLine(isPlaying: playbackState.isPlaying)
+            }
+            .store(in: &cancelBag)
+        defaults.publisher(for: [.menuBarHidesLyricsWhenPaused, .menuBarKaraokeProgressEnabled, .globalLyricsOffset])
+            .receive(on: DispatchQueue.lyricsDisplay)
+            .sink { [weak self] _ in
+                self?.showLyricsLine(isPlaying: selectedPlayer.playbackState.isPlaying)
+            }
+            .store(in: &cancelBag)
+        // A new offset moves where the karaoke progress is, not which line
+        // is on screen.
+        AppController.shared.publisher(for: \.lyricsOffset)
+            .signal()
+            .merge(with: PlaybackRouteLyricsOffsetController.shared.currentRouteOffsetDidChange)
+            .receive(on: DispatchQueue.lyricsDisplay)
+            .sink { [weak self] in
+                self?.showLyricsLine(isPlaying: selectedPlayer.playbackState.isPlaying)
+            }
+            .store(in: &cancelBag)
+        selectedPlayer.currentTrackWillChange
+            .signal()
+            .receive(on: DispatchQueue.main)
+            .invoke(MenuBarLyricsController.updateButtonsEnabledState, weaklyOn: self)
+            .store(in: &cancelBag)
+    }
+
+    // MARK: - Control Button Setup
+
+    private func setupControlButtons() {
+        configureControlButton(
+            previousButton,
+            image: MenuBarLyricsController.previousImage,
+            action: #selector(previousAction)
+        )
+        configureControlButton(
+            playPauseButton,
+            image: MenuBarLyricsController.playImage,
+            action: #selector(playPauseAction)
+        )
+        configureControlButton(
+            nextButton,
+            image: MenuBarLyricsController.nextImage,
+            action: #selector(nextAction)
+        )
+    }
+
+    private func configureControlButton(_ button: MenuBarControlButton, image: NSImage?, action: Selector) {
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleProportionallyDown
+        button.bezelStyle = .regularSquare
+        button.image = image
+        button.target = self
+        button.action = action
+    }
+
+    // MARK: - Control Button Actions
+
+    @objc private func previousAction() {
+        selectedPlayer.skipToPreviousItem()
+    }
+
+    @objc private func playPauseAction() {
+        selectedPlayer.playPause()
+    }
+
+    @objc private func nextAction() {
+        selectedPlayer.skipToNextItem()
+    }
+
+    // MARK: - Layout
+
+    private func layoutLyricStatusItemContents() {
+        guard let button = lyricStatusItem?.button else { return }
+
+        if contentStackView.superview !== button {
+            button.addSubview(contentStackView)
+            contentStackView.snp.makeConstraints { make in
+                make.edges.equalToSuperview()
+            }
+        }
+
+        let hidden = !controlsVisible
+        previousButton.isHidden = hidden
+        playPauseButton.isHidden = hidden
+        nextButton.isHidden = hidden
+
+        contentStackView.layoutSubtreeIfNeeded()
+        button.frame = CGRect(
+            x: 0,
+            y: 0,
+            width: contentStackView.fittingSize.width,
+            height: NSStatusBar.system.thickness
+        )
+    }
+
+    // MARK: - State Update Helpers
+
+    private func updatePlayPauseIcon() {
+        playPauseButton.image = selectedPlayer.playbackState.isPlaying
+            ? MenuBarLyricsController.pauseImage
+            : MenuBarLyricsController.playImage
+    }
+
+    private func updateButtonsEnabledState() {
+        let hasTrack = selectedPlayer.currentTrack != nil
+        previousButton.isEnabled = hasTrack
+        playPauseButton.isEnabled = hasTrack
+        nextButton.isEnabled = hasTrack
     }
 
     private func handleLyricsDisplay(event: (lyrics: Lyrics?, index: Int?)) {
-        guard !defaults[.disableLyricsWhenPaused] || selectedPlayer.playbackState.isPlaying,
-              let lyrics = event.lyrics,
-              let index = event.index else {
-//            screenLyrics = (MenuBarLyricsController.defaultLyric, 2)
+        latestLyricsEvent = event
+        showLyricsLine(isPlaying: selectedPlayer.playbackState.isPlaying)
+    }
+
+    /// Runs on `DispatchQueue.lyricsDisplay`.
+    private func showLyricsLine(isPlaying: Bool) {
+        let (lyrics, index) = latestLyricsEvent
+        let display = MenuBarLyricsLinePolicy.display(
+            lineCount: lyrics?.lines.count,
+            currentLineIndex: index,
+            isPlaying: isPlaying,
+            hidesLyricsWhenPaused: defaults[.menuBarHidesLyricsWhenPaused]
+        )
+        switch display {
+        case .unchanged:
             return
+        case .placeholder:
+            if screenLyrics.lyrics != MenuBarLyricsController.defaultLyric {
+                screenLyrics = MenuBarLyricsController.placeholderScreenLyrics
+            }
+        case let .line(lineIndex):
+            if let lyrics {
+                showLine(at: lineIndex, of: lyrics)
+            }
         }
+    }
+
+    private func showLine(at index: Int, of lyrics: Lyrics) {
         let currentLine = lyrics.lines[index]
         var newScreenLyrics = currentLine.content
         if let converter = ChineseConverter.shared, lyrics.metadata.language?.hasPrefix("zh") == true {
             newScreenLyrics = converter.convert(newScreenLyrics)
         }
-        if newScreenLyrics == screenLyrics.lyrics {
+        let karaokeProgress = defaults[.menuBarKaraokeProgressEnabled]
+            ? KaraokeLineTiming(line: currentLine).map { KaraokeProgress(timing: $0, timeDelay: lyrics.adjustedTimeDelay) }
+            : nil
+        // The same text again is the same line on screen, unless it is sung
+        // again: then its progress starts over.
+        if newScreenLyrics == screenLyrics.lyrics, karaokeProgress == screenLyrics.karaokeProgress {
             return
         }
         let lineDisplayTime: TimeInterval
@@ -86,12 +352,12 @@ class MenuBarLyricsController {
         } else {
             lineDisplayTime = 2
         }
-        screenLyrics = (newScreenLyrics, lineDisplayTime)
+        screenLyrics = (newScreenLyrics, lineDisplayTime, karaokeProgress)
     }
 
     @objc private func updateStatusItems() {
         guard !defaults[.hideMenuBarItems] else {
-            marqueeLabel.removeFromSuperview()
+            contentStackView.removeFromSuperview()
             iconStatusItem = nil
             lyricStatusItem = nil
             lastDisplayMode = nil
@@ -99,7 +365,7 @@ class MenuBarLyricsController {
         }
 
         guard defaults[.menuBarLyricsEnabled] else {
-            marqueeLabel.removeFromSuperview()
+            contentStackView.removeFromSuperview()
             if iconStatusItem == nil {
                 setupIconStatusItem()
             }
@@ -122,8 +388,8 @@ class MenuBarLyricsController {
             setupIconStatusItem()
             setupLyricStatusItem()
         }
-
-        marqueeLabel.setStringValue(screenLyrics.lyrics, lineDisplayTime: screenLyrics.duration)
+        layoutLyricStatusItemContents()
+        updateMarqueeText()
     }
 
     private func updateCombinedStatusLyrics() {
@@ -131,26 +397,48 @@ class MenuBarLyricsController {
             iconStatusItem = nil
             setupLyricStatusItem()
         }
+        layoutLyricStatusItemContents()
+        updateMarqueeText()
+    }
 
-        marqueeLabel.setStringValue(screenLyrics.lyrics, lineDisplayTime: screenLyrics.duration)
+    private func updateKaraokeProgressColor() {
+        marqueeLabel.sungTextColor = defaults[.menuBarKaraokeProgressColor]
+    }
+
+    private func updateScrollFrameRate() {
+        marqueeLabel.maximumScrollFramesPerSecond = Double(defaults[.menuBarLyricsScrollFramesPerSecond])
+    }
+
+    private func updateMarqueeText() {
+        marqueeLabel.setStringValue(displayedScreenLyrics.lyrics, lineDisplayTime: displayedScreenLyrics.duration)
+        updateKaraokeProgress(playbackState: selectedPlayer.playbackState)
+    }
+
+    /// Anchors the line's karaoke progress at where `playbackState` has
+    /// playback now. Runs on the main queue.
+    private func updateKaraokeProgress(playbackState: PlaybackState) {
+        let karaokeProgress = displayedScreenLyrics.karaokeProgress
+        let playbackPosition = playbackState.lyricsDisplayTime(trackDuration: selectedPlayer.currentTrack?.duration)
+        marqueeLabel.setKaraokeTiming(karaokeProgress?.timing, lyricsTime: playbackPosition + (karaokeProgress?.timeDelay ?? 0))
     }
 
     private func setupLyricStatusItem() {
-        marqueeLabel.removeFromSuperview()
+        contentStackView.removeFromSuperview()
         lyricStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         lyricStatusItem?.button?.title = ""
         lyricStatusItem?.button?.image = nil
         lyricStatusItem?.length = NSStatusItem.variableLength
-        lyricStatusItem?.button?.frame = marqueeLabel.bounds
-        lyricStatusItem?.button?.addSubview(marqueeLabel)
+        layoutLyricStatusItemContents()
         setupStatusItemMenu()
     }
 
     private func setupIconStatusItem() {
-        iconStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        // Square, like every other icon-only item: the menu bar sizes it and
+        // its highlight. A fixed 30 pt around the 16 pt icon left the
+        // highlight about a third wider than its neighbours' (#214).
+        iconStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         iconStatusItem?.button?.title = ""
         iconStatusItem?.button?.image = buttonImage
-        iconStatusItem?.length = buttonlength
         setupStatusItemMenu()
     }
 
@@ -167,27 +455,55 @@ class MenuBarLyricsController {
     }
 }
 
-// MARK: - Status Item Visibility
+// MARK: - Lyric Line
 
-extension NSStatusItem {
-    fileprivate var isVisibe: Bool {
-        guard let buttonFrame = button?.frame,
-              let frame = button?.window?.convertToScreen(buttonFrame) else {
-            return false
+/// What the lyrics status item needs from its scrolling line, whichever of
+/// the two hosts it.
+private protocol MenuBarLyricsMarquee: NSView {
+    func setStringValue(_ value: String, lineDisplayTime: TimeInterval)
+    func setKaraokeTiming(_ timing: KaraokeLineTiming?, lyricsTime: TimeInterval)
+    /// `nil` is the accent colour.
+    var sungTextColor: NSColor? { get set }
+    func setPlaybackPaused(_ isPaused: Bool)
+    /// Zero or less means the line's own default.
+    var maximumScrollFramesPerSecond: Double { get set }
+}
+
+@available(macOS 26, *)
+extension MenuBarMarqueeLabel: MenuBarLyricsMarquee {}
+
+extension MarqueeLabel: MenuBarLyricsMarquee {
+    /// MarqueeLabel shows no karaoke progress: the menu bar's progress needs
+    /// macOS 26, where `MenuBarMarqueeLabel` draws the line.
+    fileprivate func setKaraokeTiming(_ timing: KaraokeLineTiming?, lyricsTime: TimeInterval) {}
+
+    /// Nothing is sung, so there is nothing to colour.
+    fileprivate var sungTextColor: NSColor? {
+        get { nil }
+        set {}
+    }
+
+    /// MarqueeLabel keeps scrolling through a pause, as it always has.
+    fileprivate func setPlaybackPaused(_ isPaused: Bool) {}
+
+    /// MarqueeLabel's animation runs at the display's rate and takes no cap.
+    fileprivate var maximumScrollFramesPerSecond: Double {
+        get { 0 }
+        set {}
+    }
+}
+
+// MARK: - Menu Bar Control Button
+
+private final class MenuBarControlButton: NSButton {
+    override func draw(_ dirtyRect: NSRect) {
+        if isHighlighted {
+            let highlightRect = bounds.insetBy(dx: 2, dy: 2)
+            let path = NSBezierPath(roundedRect: highlightRect, xRadius: 4, yRadius: 4)
+            NSColor.controlAccentColor.setFill()
+            path.fill()
         }
-
-        let point = CGPoint(x: frame.midX, y: frame.midY)
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }) else {
-            return false
-        }
-        let carbonPoint = CGPoint(x: point.x, y: screen.frame.height - point.y - 1)
-
-        guard let element = try? AXUIElement.systemWide().element(at: carbonPoint),
-              let pid = try? element.pid() else {
-            return false
-        }
-
-        return getpid() == pid
+        super.draw(dirtyRect)
     }
 }
 
