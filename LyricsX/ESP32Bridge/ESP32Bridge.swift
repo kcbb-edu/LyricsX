@@ -342,7 +342,7 @@ enum LyricsXBridgeSearch {
                     )
                     var requests = [original]
                     if case .info(let title, _) = original.searchTerm, TrackNameResolver.shared.isEnabled,
-                       recording.duration > 0, !recording.title.isEmpty, !recording.artist.isEmpty {
+                       recording.duration >= 0, !recording.title.isEmpty, !recording.artist.isEmpty {
                         requests = recording.queries(resolved: resolved, originalTitle: title).map { term in
                             let query = LyricsSearchRequest.SearchTerm.info(title: term.title, artist: term.artist)
                             var request = query == original.searchTerm ? original : original.derived(searchTerm: query)
@@ -354,6 +354,7 @@ enum LyricsXBridgeSearch {
                             return request
                         }
                     }
+                    var fallback: (rank: Double, lyrics: Lyrics)?
                     for (index, request) in requests.enumerated() {
                         try Task.checkCancellation()
                         var found = false
@@ -367,21 +368,32 @@ enum LyricsXBridgeSearch {
                                    case let .info(name, singer) = recovered.searchTerm {
                                     alias = ResolvedTrackName(title: name, artist: singer, album: nil)
                                 }
-                                if requests.count > 1 || alias != nil {
-                                    guard recording.accepts(title: lyrics.idTags[.title], artist: lyrics.idTags[.artist],
-                                                            album: lyrics.idTags[.album], length: lyrics.length, resolved: alias),
+                                if request.userInfo["LyricsXBridgeTitle"] != nil || alias != nil {
+                                    let name = lyrics.idTags[.title], singer = lyrics.idTags[.artist]
+                                    let album = lyrics.idTags[.album]
+                                    let length = lyrics.length
+                                    let limit = length ?? recording.duration
+                                    guard let rank = recording.lyricRank(title: name, artist: singer, album: album,
+                                                                         length: length, resolved: alias),
                                           lyrics.lines.contains(where: { $0.enabled && $0.position.isFinite && $0.position >= 0
-                                              && $0.position <= recording.duration && !$0.content.isEmpty }) else { continue }
+                                              && $0.position <= limit && !$0.content.isEmpty }),
+                                          length != nil || lyrics.lines.allSatisfy({ $0.position <= limit + 10 }) else { continue }
+                                    if rank > 0 {
+                                        if rank < (fallback?.rank ?? .infinity) { fallback = (rank, lyrics) }
+                                        continue
+                                    }
                                 }
                                 found = true
                                 continuation.yield(lyrics)
                             }
                         } catch {
                             try Task.checkCancellation()
-                            if found || index == requests.count - 1 { throw error }
+                            if found || (index == requests.count - 1 && fallback == nil) { throw error }
                         }
-                        if found { break }
+                        if found { fallback = nil; break }
                     }
+                    try Task.checkCancellation()
+                    if let fallback { continuation.yield(fallback.lyrics) }
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)

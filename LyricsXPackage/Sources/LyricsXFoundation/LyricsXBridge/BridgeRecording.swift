@@ -177,8 +177,28 @@ public struct BridgeRecording: Sendable {
         return terms
     }
 
-    func validSegment(start: Double, span: Double) -> Bool {
-        start >= 0 && span >= 0 && start + span <= duration + 10
+    func validSegment(start: Double, span: Double, length: Double? = nil) -> Bool {
+        start >= 0 && span >= 0 && start + span <= (length ?? duration) + 10
+    }
+
+    // A weaker lyric match must never authorize Apple aliases, artwork or a catalog ID.
+    public func lyricRank(title name: String?, artist singer: String?, album release: String?,
+                          length: Double?, resolved: ResolvedTrackName?) -> Double? {
+        guard let name, let singer, duration.isFinite, duration >= 0, duration <= 3600 else { return nil }
+        // QQMusic may omit the length tag. Only consider it after timed candidates.
+        if let length, !length.isFinite || length <= 0 || length > 3600 { return nil }
+        if accepts(title: name, artist: singer, album: release, length: length, resolved: resolved) { return 0 }
+        let delta = length.map { abs(duration - $0) }
+        if let delta, duration > 0, delta > 15 { return nil }
+        guard Self.versions(name + " " + (release ?? "")) == Self.versions(title + " " + album) else { return nil }
+        let t = Self.titleKey(name), a = Self.key(singer)
+        guard !t.isEmpty, !a.isEmpty,
+              Self.titleKey(title) == t || resolved.map({ Self.titleKey($0.title) == t }) == true,
+              Self.key(artist) == a || resolved.map({ Self.key($0.artist) == a }) == true else { return nil }
+        guard let delta else { return duration > 0 ? 16 : nil }
+        if duration > 0 { return delta }
+        let albumKey = Self.albumKey(album)
+        return !albumKey.isEmpty && albumKey == Self.albumKey(release ?? "") ? 1 : 2
     }
 
     public func accepts(title name: String?, artist singer: String?, album release: String?, length: Double?,
