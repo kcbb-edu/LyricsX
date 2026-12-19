@@ -247,27 +247,40 @@ private struct ScreenPage: View {
         }
     }
 
+    // The compact third of an 800 px display only fits Clock and Home Status.
+    private func fits(_ app: Int, in slot: String, layout: Int) -> Bool {
+        guard client.width == 800, layout == (slot == "dash_left" ? 3 : 2) else { return true }
+        return app == 0 || app == 4
+    }
+
+    private func acceptsLayout(_ layout: Int) -> Bool {
+        ["dash_left", "dash_right"].allSatisfy { fits(client.prefs[$0] ?? 0, in: $0, layout: layout) }
+    }
+
     private var displaySection: some View {
         PrefSection(title: "本機 · 顯示與分屏") {
             PrefSlider(title: "亮度", value: client.prefs["brightness"] ?? 100, range: 5...100,
                        icons: ("sun.min", "sun.max")) { set("brightness", $0) }
             Toggle("翻轉畫面（USB 線換邊時用）", isOn: toggle("flipped"))
             if client.prefs["dash_auto"] != nil, client.prefs["dash_layout"] == 1, client.prefs["dash_left"] == 0, client.prefs["dash_right"] == 5 {
-                Toggle("自動調整時鐘與家居／歌詞的分屏比例", isOn: toggle("dash_auto"))
+                Toggle("按內容暫時改變比例", isOn: toggle("dash_auto"))
             }
             if client.prefs["dash_layout"] != nil {
                 Picker("基本分屏比例", selection: pref("dash_layout")) {
-                    ForEach(Array(["單區", "1:1", "左寬 2:1", "右寬 1:2"].enumerated()), id: \.offset) { index, name in
-                        Text(name).tag(index)
+                    ForEach(Array(["單一 App", "並排 1:1", "左寬 2:1", "右寬 1:2"].enumerated()), id: \.offset) { index, name in
+                        Text(name).tag(index).disabled(!acceptsLayout(index))
                     }
+                }
+                if client.width == 800 {
+                    Caption("窄區只支援時鐘與家居狀態。可先選並排 1:1，再調整兩區內容。")
                 }
             }
             ForEach(["dash_left", "dash_right"], id: \.self) { key in
                 if client.prefs[key] != nil && (key == "dash_left" || client.prefs["dash_layout"] != 0) {
                     Picker(key == "dash_right" ? "右區" : ((client.prefs["dash_layout"] ?? 0) == 0 ? "主區" : "左區"), selection: pref(key)) {
-                        ForEach(Array(["本機 · 時鐘", "LyricsX · Mac 歌詞", "HA · 家居控制", "HA · HomePod 歌詞", "HA · 家居狀態", "HA · 自動家居／歌詞"].enumerated()), id: \.offset) { index, name in
+                        ForEach(Array(["時鐘", "Mac 歌詞", "家居控制", "HomePod 歌詞", "家居狀態", "自動家居／歌詞"].enumerated()), id: \.offset) { index, name in
                             Text(name).tag(index)
-                                .disabled(index == 1 && (client.prefs["dash_layout"] ?? 0) != 0 && client.prefs[key == "dash_left" ? "dash_right" : "dash_left"] == 1)
+                                .disabled(!fits(index, in: key, layout: client.prefs["dash_layout"] ?? 0))
                         }
                     }
                 }
