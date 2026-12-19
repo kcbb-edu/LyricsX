@@ -187,14 +187,14 @@ final class ESP32Bridge: @unchecked Sendable {
         let title = track.title ?? ""
         let artist = track.artist ?? ""
         let duration = track.duration ?? 0
-        let cached = TrackNameResolver.shared.cachedName(title: title, artist: artist, duration: duration)
+        let cached = TrackNameResolver.shared.cachedName(title: title, artist: artist, album: track.album, duration: duration)
         sendTrack(track, resolved: cached)
         // AppController 会马上把歌词清空，这里不用另外发 lyrics
         updateNameStatus(.init(originalTitle: title, originalArtist: artist, resolved: cached, isLookingUp: cached == nil))
 
         // 中文名查到后再发一次 track（通常跟搜歌词共用同一个查询）
         resolveTask = Task { [weak self] in
-            let resolved = await TrackNameResolver.shared.resolve(title: title, artist: artist, duration: duration)
+            let resolved = await TrackNameResolver.shared.resolve(title: title, artist: artist, album: track.album, duration: duration)
             guard !Task.isCancelled else { return }
             self?.updateNameStatus(.init(originalTitle: title, originalArtist: artist, resolved: resolved, isLookingUp: false))
             guard let resolved else { return }
@@ -324,27 +324,48 @@ enum LyricsXBridgeSearch {
     /// 派生请求沿用原请求的 id，AppController 以此辨认同一次搜索。
     static func lyrics(
         provider: LyricsProvider,
-        original: LyricsSearchRequest
+        original: LyricsSearchRequest,
+        track: MusicTrack,
+        strict: Bool = false
     ) -> AsyncThrowingStream<Lyrics, Error> {
         AsyncThrowingStream { continuation in
             let task = Task { @MainActor in
                 do {
+                    let recording = BridgeRecording(title: track.title ?? "", artist: track.artist ?? "",
+                                                    album: track.album, duration: original.duration)
+                    let resolved = await TrackNameResolver.shared.resolve(
+                        title: recording.title, artist: recording.artist, album: recording.album, duration: recording.duration
+                    )
                     var requests = [original]
-                    if case .info(let title, let artist) = original.searchTerm,
-                       let resolved = await TrackNameResolver.shared.resolve(
-                           title: title, artist: artist, duration: original.duration
-                       ) {
-                        let chinese = original.derived(searchTerm: .info(title: resolved.title, artist: resolved.artist))
-                        requests.insert(chinese, at: 0)
-                        NSLog("[LyricsXBridge] 用中文名搜索：%@ - %@（原名 %@ - %@）",
-                              resolved.title, resolved.artist, title, artist)
+                    if case .info(let title, _) = original.searchTerm, TrackNameResolver.shared.isEnabled,
+                       recording.duration > 0, !recording.title.isEmpty, !recording.artist.isEmpty {
+                        requests = recording.queries(resolved: resolved, originalTitle: title).map { term in
+                            let query = LyricsSearchRequest.SearchTerm.info(title: term.title, artist: term.artist)
+                            var request = query == original.searchTerm ? original : original.derived(searchTerm: query)
+                            request.userInfo["LyricsXBridgeTitle"] = recording.title
+                            request.userInfo["LyricsXBridgeAlbum"] = recording.album
+                            return request
+                        }
                     }
-                    for request in requests {
+                    for (index, request) in requests.enumerated() {
                         try Task.checkCancellation()
                         var found = false
-                        for try await lyrics in provider.lyrics(for: request) {
-                            found = true
-                            continuation.yield(lyrics)
+                        do {
+                            for try await lyrics in provider.lyrics(for: request) {
+                                try Task.checkCancellation()
+                                if strict && !lyrics.isMatched() { continue }
+                                if requests.count > 1 {
+                                    guard recording.accepts(title: lyrics.idTags[.title], artist: lyrics.idTags[.artist],
+                                                            album: lyrics.idTags[.album], length: lyrics.length, resolved: resolved),
+                                          lyrics.lines.contains(where: { $0.enabled && $0.position.isFinite && $0.position >= 0
+                                              && $0.position <= recording.duration && !$0.content.isEmpty }) else { continue }
+                                }
+                                found = true
+                                continuation.yield(lyrics)
+                            }
+                        } catch {
+                            try Task.checkCancellation()
+                            if found || index == requests.count - 1 { throw error }
                         }
                         if found { break }
                     }

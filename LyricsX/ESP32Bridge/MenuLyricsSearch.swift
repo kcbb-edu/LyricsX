@@ -49,7 +49,7 @@ final class MenuLyricsSearch: NSObject {
             do {
                 // 跟自动搜索一样：先用中文名，搜不到再用原名
                 for try await lyrics in LyricsXBridgeSearch.lyrics(provider: AppController.shared.lyricsManager,
-                                                                   original: request) {
+                                                                   original: request, track: track) {
                     guard let self, self.trackID == id else { return }
                     self.received(lyrics)
                 }

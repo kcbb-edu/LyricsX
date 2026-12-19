@@ -314,7 +314,7 @@ final class AppController: NSObject {
             LyricsProviders.Service.lrclib,
         ]
         .filter { sourceSwitches.isEnabled($0.id) }
-        .map { $0.create() }
+        .map { $0.id == .kugou ? BridgeKugou() : $0.create() } // LyricsXBridge
         if sourceSwitches.isEnabled(.musixmatch) {
             tokenFreeProviders.append(LyricsProviders.Service.musixmatch.create(.init(usertoken: musixmatchToken)))
         }
@@ -710,7 +710,8 @@ final class AppController: NSObject {
                 var firstReceived = false
                 var collectionStart: Date?
 
-                let stream = LyricsXBridgeSearch.lyrics(provider: lyricsManager, original: request)
+                let stream = LyricsXBridgeSearch.lyrics(provider: lyricsManager, original: request,
+                                                        track: track, strict: defaults[.strictSearchEnabled])
                 let completion = try await LyricsSearchCompletion.consume(stream) { lyrics in
                     if !firstReceived {
                         // Set before the result goes on screen, so that its
@@ -1504,7 +1505,9 @@ final class AppController: NSObject {
             defer { candidateReplenishTask = nil }
             var hasSwitched = false
             do {
-                let completion = try await LyricsSearchCompletion.consume(lyricsManager.lyrics(for: request)) { lyrics in
+                let stream = LyricsXBridgeSearch.lyrics(provider: lyricsManager, original: request,
+                                                        track: track, strict: defaults[.strictSearchEnabled])
+                let completion = try await LyricsSearchCompletion.consume(stream) { lyrics in
                     lyricsReceived(lyrics: lyrics)
                     guard !hasSwitched,
                           selectedPlayer.currentTrack?.id == track.id,
