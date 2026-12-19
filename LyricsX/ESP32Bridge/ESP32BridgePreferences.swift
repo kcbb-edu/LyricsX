@@ -262,9 +262,6 @@ private struct ScreenPage: View {
             PrefSlider(title: "亮度", value: client.prefs["brightness"] ?? 100, range: 5...100,
                        icons: ("sun.min", "sun.max")) { set("brightness", $0) }
             Toggle("翻轉畫面（USB 線換邊時用）", isOn: toggle("flipped"))
-            if client.prefs["dash_auto"] != nil, client.prefs["dash_layout"] == 1, client.prefs["dash_left"] == 0, client.prefs["dash_right"] == 5 {
-                Toggle("按內容暫時改變比例", isOn: toggle("dash_auto"))
-            }
             if client.prefs["dash_layout"] != nil {
                 Picker("基本分屏比例", selection: pref("dash_layout")) {
                     ForEach(Array(["單一 App", "並排 1:1", "左寬 2:1", "右寬 1:2"].enumerated()), id: \.offset) { index, name in
@@ -285,14 +282,30 @@ private struct ScreenPage: View {
                     }
                 }
             }
+            let split = (client.prefs["dash_layout"] ?? 0) != 0
+            let apps = [client.prefs["dash_left"], client.prefs["dash_right"]]
+            if split && (apps.contains(1) || apps.contains(5)) {
+                Caption("Mac 歌詞與自動家居／歌詞各限一區。在另一區選取時，顯示器會對調兩區內容。")
+            }
+            if client.prefs["dash_auto"] != nil {
+                let automatic = split && apps.contains(5)
+                Toggle("按內容暫時改變比例", isOn: toggle("dash_auto"))
+                Caption(automatic
+                    ? "分屏搭配『自動家居／歌詞』時生效：閒置將另一側展開全屏，有提醒用 1:1，播歌時放大歌詞側。"
+                    : "目前組合未包含自動家居／歌詞")
+            }
             Caption("這些設定存在顯示器上，在顯示器的設定頁也可以改，兩邊會同步。")
         }
     }
 
     private var playingSection: some View {
         PrefSection(title: "LyricsX · 播放中") {
-            LayoutPicker(selection: client.prefs["now_style"] ?? 0,
-                         aspect: CGFloat(client.width ?? 16) / CGFloat(max(client.height ?? 9, 1))) { set("now_style", $0) }
+            Text("版面樣式")
+            // Mac 协议沿用 0 歌词为主、1 大封面。选择器顺序与屏幕和 HomePod 一致。
+            LayoutPicker(selection: client.prefs["now_style"] == 1 ? 0 : 1,
+                         aspect: CGFloat(client.width ?? 16) / CGFloat(max(client.height ?? 9, 1))) {
+                set("now_style", $0 == 0 ? 1 : 0)
+            }
             Divider()
             PrefSlider(title: "字體大小", value: client.prefs["font_scale"] ?? 100, range: 50...200,
                        icons: ("textformat.size.smaller", "textformat.size.larger")) { set("font_scale", $0) }
@@ -307,9 +320,9 @@ private struct ScreenPage: View {
 
     private var backgroundSection: some View {
         PrefSection(title: "背景") {
-            Picker("背景", selection: pref("bg_mode")) {
-                Text("封面模糊").tag(0)
-                Text("純色").tag(1)
+            Picker("背景模式", selection: pref("bg_mode")) {
+                Text("模糊封面").tag(0)
+                Text("純色背景").tag(1)
             }
             .pickerStyle(.segmented)
             .fixedSize()
@@ -591,12 +604,12 @@ private struct LayoutPicker: View {
             ForEach(0..<2, id: \.self) { style in
                 Button { choose(style) } label: {
                     VStack(spacing: 6) {
-                        LayoutWireframe(coverBeside: style == 1)
+                        LayoutWireframe(coverBeside: style == 0)
                             .frame(width: 170, height: 170 / aspect)
                             .overlay(RoundedRectangle(cornerRadius: 6)
                                 .stroke(selection == style ? Color.accentColor : Color.secondary.opacity(0.3),
                                         lineWidth: selection == style ? 2.5 : 1))
-                        Text(style == 0 ? "歌詞為主" : "封面在旁")
+                        Text(style == 0 ? "大封面" : "歌詞為主")
                             .font(.caption)
                             .foregroundColor(selection == style ? .primary : .secondary)
                     }
