@@ -348,11 +348,15 @@ private struct ScreenPage: View {
             .pickerStyle(.segmented)
             .fixedSize()
             if client.prefs["clock_palette"] != nil {
-                Picker("鐘面顏色", selection: pref("clock_palette")) {
-                    ForEach(Array(["原色", "薄荷", "琥珀", "紫藤", "晴藍", "玫瑰"].enumerated()), id: \.offset) { index, name in
+                let ips = client.prefs["clock_palette_v2"] != nil
+                let palettes = ips
+                    ? ["月白原色", "冰川晴藍", "琥珀暖金", "薄荷霧綠", "暮光紫藤", "珊瑚玫瑰", "赭紅夜光", "海鹽青瓷", "苔原橄欖", "香檳沙金"]
+                    : ["原色", "薄荷", "琥珀", "紫藤", "晴藍", "玫瑰"]
+                Picker("鐘面顏色", selection: pref(ips ? "clock_palette_v2" : "clock_palette")) {
+                    ForEach(Array(palettes.enumerated()), id: \.offset) { index, name in
                         Text(name).tag(index)
                     }
-                    if client.prefs["clock_date"] != nil { Text("每日隨機").tag(6) }
+                    if client.prefs["clock_date"] != nil { Text("每日隨機").tag(palettes.count) }
                 }
                 if client.prefs["clock_date"] != nil {
                     Toggle("此鐘面顯示日期", isOn: toggle("clock_date"))
