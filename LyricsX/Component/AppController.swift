@@ -324,7 +324,7 @@ final class AppController: NSObject {
         // widens the search, it is not a lyrics source itself.
         var plugins: [LyricsSearchRequestPlugin] = []
         if #available(macOS 12.0, *), defaults[.appleMusicNameRecoveryEnabled], selectedPlayer.name == .appleMusic {
-            plugins.append(AppleMusicNameRecoveryPlugin())
+            plugins.append(BridgeAppleRecovery()) // LyricsXBridge
         }
         // Installed before the token check below, which waits on the
         // network: a search that starts meanwhile — the first track after

@@ -9,6 +9,12 @@ public struct ResolvedTrackName: Codable, Sendable, Equatable {
     public var title: String
     public var artist: String
     public var album: String?
+
+    public init(title: String, artist: String, album: String? = nil) {
+        self.title = title
+        self.artist = artist
+        self.album = album
+    }
 }
 
 public actor TrackNameResolver {
@@ -49,18 +55,18 @@ public actor TrackNameResolver {
     }
 
     /// 只查缓存（同步），给手动搜索窗口预填用。返回 nil 表示没有中文名可用。
-    public nonisolated func cachedName(title: String, artist: String, album: String?, duration: TimeInterval) -> ResolvedTrackName? {
+    public nonisolated func cachedName(title: String, artist: String, album: String?, duration: TimeInterval, catalogID: Int? = nil) -> ResolvedTrackName? {
         guard isEnabled else { return nil }
-        return cache.get(Self.cacheKey(title: title, artist: artist, album: album, duration: duration))?.result
+        return cache.get(Self.cacheKey(title: title, artist: artist, album: album, duration: duration, catalogID: catalogID))?.result
     }
 
     /// 查中文名。返回 nil 表示不需要改名、查不到或出错 —— 这时照原本名字搜歌词即可。
-    public func resolve(title: String, artist: String, album: String?, duration: TimeInterval) async -> ResolvedTrackName? {
+    public func resolve(title: String, artist: String, album: String?, duration: TimeInterval, catalogID: Int? = nil) async -> ResolvedTrackName? {
         guard isEnabled, !title.isEmpty, !artist.isEmpty, duration.isFinite, duration > 0 else { return nil }
         // 歌名和歌手都已经有中日韩文字，不用处理
-        if Self.containsCJK(title), Self.containsCJK(artist) { return nil }
+        if Self.containsCJK(BridgeRecording.searchTitle(title)), Self.containsCJK(artist) { return nil }
 
-        let key = Self.cacheKey(title: title, artist: artist, album: album, duration: duration)
+        let key = Self.cacheKey(title: title, artist: artist, album: album, duration: duration, catalogID: catalogID)
         if let entry = cache.get(key) {
             if entry.result != nil || Date().timeIntervalSince(entry.date) < Self.negativeCacheLifetime {
                 return entry.result
@@ -70,7 +76,7 @@ public actor TrackNameResolver {
             return try? await task.value
         }
 
-        let track = BridgeRecording(title: title, artist: artist, album: album, duration: duration)
+        let track = BridgeRecording(title: title, artist: artist, album: album, duration: duration, catalogID: catalogID)
         let task = Task { try await self.lookup(track) }
         inFlight[key] = task
         defer { inFlight[key] = nil }
@@ -103,9 +109,30 @@ public actor TrackNameResolver {
         return try JSONDecoder().decode(SearchResponse.self, from: data).results
     }
 
+    // Artwork and name resolution can start at the same time. Only share the
+    // public response, never the decision to accept a name or a particular cover.
+    private var pending: [String: Task<[BridgeRecording.Item], Error>] = [:]
+    private var last: (term: String, date: Date, items: [BridgeRecording.Item])?
+
+    func songs(_ term: String) async throws -> [BridgeRecording.Item] {
+        if let last, last.term == term, Date().timeIntervalSince(last.date) < 30 { return last.items }
+        if let task = pending[term] { return try await task.value }
+        let task = Task { try await search(term, entity: "song", limit: 10) }
+        pending[term] = task
+        defer { pending[term] = nil }
+        let items = try await task.value
+        last = (term, Date(), items)
+        return items
+    }
+
     private func lookup(_ track: BridgeRecording) async throws -> ResolvedTrackName? {
-        let rows = try await search("\(track.title) \(track.artist)", entity: "song", limit: 10)
-        guard let match = track.match(rows) else { return nil }
+        let bare = BridgeRecording.searchTitle(track.title)
+        let rows = try await songs("\(bare) \(track.artist)")
+        var candidate = track.match(rows)
+        if candidate == nil, bare != track.title {
+            candidate = track.match(try await songs("\(track.title) \(track.artist)"))
+        }
+        guard let match = candidate else { return nil }
         if let id = match.verify {
             let artists = try await search(track.artist, entity: "musicArtist", limit: 1)
             guard artists.first?.artistId == id else { return nil }
@@ -113,9 +140,9 @@ public actor TrackNameResolver {
         return match.name
     }
 
-    private static func cacheKey(title: String, artist: String, album: String?, duration: TimeInterval) -> String {
+    private static func cacheKey(title: String, artist: String, album: String?, duration: TimeInterval, catalogID: Int? = nil) -> String {
         // Separate the old nearest-duration cache, including incorrect positive entries.
-        ["v2", title, artist, album ?? "", String((duration * 10).rounded())].joined(separator: "\u{1F}")
+        ["v3", title, artist, album ?? "", String((duration * 10).rounded()), catalogID.map(String.init) ?? ""].joined(separator: "\u{1F}")
     }
 
     /// 有没有中日韩文字（汉字、假名、韩文）

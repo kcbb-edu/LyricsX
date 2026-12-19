@@ -182,7 +182,7 @@ final class SearchLyricsViewController: NSViewController, NSTableViewDelegate, N
             showSelectedResultInPreview()
             return
         }
-        let cached = TrackNameResolver.shared.cachedName(title: track.title ?? "", artist: track.artist ?? "", album: track.album, duration: track.duration ?? 0)
+        let cached = TrackNameResolver.shared.cachedName(title: track.title ?? "", artist: track.artist ?? "", album: track.album, duration: track.duration ?? 0, catalogID: BridgeRecording.appleSongID(track.fileURL))
         var artist = cached?.artist ?? track.artist ?? ""
         var title = cached?.title ?? track.title ?? ""
         // Prefer the native-script name a search plugin recovered for this

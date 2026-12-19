@@ -22,34 +22,15 @@ public enum BridgeArtwork {
         return URLSession(configuration: configuration)
     }()
 
-    private struct SearchResponse: Decodable {
-        struct Item: Decodable {
-            var trackTimeMillis: Double?
-            var artworkUrl100: String?
+    public static func lookup(_ track: BridgeRecording) async -> CGImage? {
+        let term = "\(BridgeRecording.searchTitle(track.title)) \(track.artist)"
+        guard let rows = try? await TrackNameResolver.shared.songs(term), !Task.isCancelled else { return nil }
+        var imageURL = track.coverURL(rows)
+        if imageURL == nil, let name = await TrackNameResolver.shared.resolve(title: track.title, artist: track.artist,
+                album: track.album, duration: track.duration, catalogID: track.catalogID) {
+            imageURL = track.coverURL(rows, resolved: name)
         }
-
-        var results: [Item]
-    }
-
-    /// 在 iTunes 商店找同一首歌的封面（长度最接近的那首），下载 600×600 的版本
-    public static func lookup(title: String, artist: String, duration: TimeInterval, storefront: String) async -> CGImage? {
-        var components = URLComponents(string: "https://itunes.apple.com/search")!
-        components.queryItems = [
-            URLQueryItem(name: "term", value: "\(title) \(artist)"),
-            URLQueryItem(name: "country", value: storefront),
-            URLQueryItem(name: "entity", value: "song"),
-            URLQueryItem(name: "limit", value: "10"),
-        ]
-        guard let url = components.url,
-              let (data, _) = try? await session.data(from: url),
-              let response = try? JSONDecoder().decode(SearchResponse.self, from: data) else { return nil }
-        func diff(_ item: SearchResponse.Item) -> Double {
-            guard duration > 0, let ms = item.trackTimeMillis else { return .infinity }
-            return abs(ms / 1000 - duration)
-        }
-        let items = response.results.filter { $0.artworkUrl100 != nil && (duration <= 0 || diff($0) <= 3) }
-        guard let best = items.min(by: { diff($0) < diff($1) }),
-              let large = URL(string: best.artworkUrl100!.replacingOccurrences(of: "100x100", with: "600x600")),
+        guard let large = imageURL, !Task.isCancelled,
               let (imageData, _) = try? await session.data(from: large),
               let source = CGImageSourceCreateWithData(imageData as CFData, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(source, 0, nil)

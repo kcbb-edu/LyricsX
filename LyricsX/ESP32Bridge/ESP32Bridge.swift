@@ -187,14 +187,15 @@ final class ESP32Bridge: @unchecked Sendable {
         let title = track.title ?? ""
         let artist = track.artist ?? ""
         let duration = track.duration ?? 0
-        let cached = TrackNameResolver.shared.cachedName(title: title, artist: artist, album: track.album, duration: duration)
+        let catalogID = BridgeRecording.appleSongID(track.fileURL)
+        let cached = TrackNameResolver.shared.cachedName(title: title, artist: artist, album: track.album, duration: duration, catalogID: catalogID)
         sendTrack(track, resolved: cached)
         // AppController 会马上把歌词清空，这里不用另外发 lyrics
         updateNameStatus(.init(originalTitle: title, originalArtist: artist, resolved: cached, isLookingUp: cached == nil))
 
         // 中文名查到后再发一次 track（通常跟搜歌词共用同一个查询）
         resolveTask = Task { [weak self] in
-            let resolved = await TrackNameResolver.shared.resolve(title: title, artist: artist, album: track.album, duration: duration)
+            let resolved = await TrackNameResolver.shared.resolve(title: title, artist: artist, album: track.album, duration: duration, catalogID: catalogID)
             guard !Task.isCancelled else { return }
             self?.updateNameStatus(.init(originalTitle: title, originalArtist: artist, resolved: resolved, isLookingUp: false))
             guard let resolved else { return }
@@ -216,9 +217,10 @@ final class ESP32Bridge: @unchecked Sendable {
             server.setArt(trackID: track.id)
             return
         }
-        let storefront = TrackNameResolver.shared.storefront
+        let recording = BridgeRecording(title: title, artist: artist, album: track.album, duration: duration,
+                                        catalogID: BridgeRecording.appleSongID(track.fileURL))
         artworkTask = Task { [weak self] in
-            let image = await BridgeArtwork.lookup(title: title, artist: artist, duration: duration, storefront: storefront)
+            let image = await BridgeArtwork.lookup(recording)
             guard let image, !Task.isCancelled else { return }
             self?.queue.async {
                 guard let self, self.trackID == track.id else { return }
@@ -332,9 +334,11 @@ enum LyricsXBridgeSearch {
             let task = Task { @MainActor in
                 do {
                     let recording = BridgeRecording(title: track.title ?? "", artist: track.artist ?? "",
-                                                    album: track.album, duration: original.duration)
+                                                    album: track.album, duration: original.duration,
+                                                    catalogID: BridgeRecording.appleSongID(track.fileURL))
                     let resolved = await TrackNameResolver.shared.resolve(
-                        title: recording.title, artist: recording.artist, album: recording.album, duration: recording.duration
+                        title: recording.title, artist: recording.artist, album: recording.album, duration: recording.duration,
+                        catalogID: recording.catalogID
                     )
                     var requests = [original]
                     if case .info(let title, _) = original.searchTerm, TrackNameResolver.shared.isEnabled,
@@ -344,6 +348,9 @@ enum LyricsXBridgeSearch {
                             var request = query == original.searchTerm ? original : original.derived(searchTerm: query)
                             request.userInfo["LyricsXBridgeTitle"] = recording.title
                             request.userInfo["LyricsXBridgeAlbum"] = recording.album
+                            if let id = recording.catalogID {
+                                request.userInfo[AppleMusicNameRecoveryPlugin.adamIDUserInfoKey] = String(id)
+                            }
                             return request
                         }
                     }
@@ -354,9 +361,15 @@ enum LyricsXBridgeSearch {
                             for try await lyrics in provider.lyrics(for: request) {
                                 try Task.checkCancellation()
                                 if strict && !lyrics.isMatched() { continue }
-                                if requests.count > 1 {
+                                var alias = resolved
+                                if let recovered = lyrics.metadata.request, recovered.origin == .plugin,
+                                   recovered.searchTerm != request.searchTerm,
+                                   case let .info(name, singer) = recovered.searchTerm {
+                                    alias = ResolvedTrackName(title: name, artist: singer, album: nil)
+                                }
+                                if requests.count > 1 || alias != nil {
                                     guard recording.accepts(title: lyrics.idTags[.title], artist: lyrics.idTags[.artist],
-                                                            album: lyrics.idTags[.album], length: lyrics.length, resolved: resolved),
+                                                            album: lyrics.idTags[.album], length: lyrics.length, resolved: alias),
                                           lyrics.lines.contains(where: { $0.enabled && $0.position.isFinite && $0.position >= 0
                                               && $0.position <= recording.duration && !$0.content.isEmpty }) else { continue }
                                 }
