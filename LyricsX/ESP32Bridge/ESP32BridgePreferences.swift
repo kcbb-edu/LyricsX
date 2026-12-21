@@ -61,7 +61,8 @@ struct ESP32BridgePreferencesView: View {
                     Text("沒有連線的顯示器").foregroundColor(.secondary)
                 }
                 ForEach(clients) { client in
-                    Label(ScreenInfo(client).name, systemImage: ScreenInfo(client).isUSB ? "cable.connector" : "wifi")
+                    let info = ScreenInfo(client)
+                    Label(info.name, systemImage: info.isUSB ? "cable.connector" : "wifi")
                         .tag(Page.screen(client.id))
                 }
             }
@@ -105,6 +106,17 @@ private struct GeneralPage: View {
                 ))
                 Caption("同一個區域網路裡的顯示器會自動找到這台 Mac；用 USB 線接著 Mac 的顯示器不需要 Wi-Fi。")
                 serverStatusRow
+            }
+            PrefSection(title: "版本") {
+                let version = DisplayVersions.mac
+                LabeledRow("LyricsX ESP32", version ?? "—")
+                Caption(DisplayVersions.status(version, latest: DisplayVersions.releases["mac"]))
+                ForEach(status.server.clients) { client in
+                    Divider()
+                    LabeledRow(ScreenInfo(client).name, client.version ?? "—")
+                    Caption(DisplayVersions.firmware(client.version))
+                }
+                Caption("依隨附清單離線比對。更新屏幕韌體需要 USB。")
             }
             PrefSection(title: "顯示器設定") {
                 Caption("亮度、字體大小、背景、播放畫面、待機時鐘等都是每塊顯示器各自的設定：在左邊選顯示器調整。")
@@ -183,9 +195,14 @@ private struct ScreenInfo {
     var isUSB: Bool { client.address == "USB" }
 
     var name: String {
+        guard let id = client.deviceId, !id.isEmpty else { return model }
+        return "\(model) · \(id.suffix(4).uppercased())"
+    }
+
+    private var model: String {
         switch client.device {
-        case "guition-p4-4.3": return "4.3 吋顯示器"
-        case "aibox-p4-6.2": return "6.2 吋顯示器"
+        case "guition-p4-4.3": return "Guition 4.3″"
+        case "aibox-p4-6.2": return "AIBox 6.2″"
         default: return client.device ?? "顯示器"
         }
     }
@@ -194,7 +211,7 @@ private struct ScreenInfo {
     var only24GHz: Bool { client.device == "guition-p4-4.3" }
 }
 
-/// 跟屏幕上的设定页同样分类：顯示 / 連線 / Wi-Fi / 關於。
+/// 共用设置先显示与分屏、时钟，再列 Mac 歌词和装置连接。
 /// 屏幕的本机设定（亮度、播放画面、待机…）存在屏幕上：这里显示它回报的值，改了就发 `set`，它套用后再回报
 private struct ScreenPage: View {
     let client: BridgeServer.Client
@@ -206,27 +223,29 @@ private struct ScreenPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             PageTitle(info.name)
+            Caption("韌體 \(client.version ?? "—") · \(DisplayVersions.firmware(client.version))")
             if client.prefs.isEmpty {
-                PrefSection(title: "本機 · 顯示與分屏") { Caption("更新這塊顯示器的韌體後，可以在這裡調整它的設定。") }
+                PrefSection(title: "顯示與分屏") { Caption("等候屏幕回報設定。") }
             } else {
                 displaySection
+                clockSection
                 playingSection
                 backgroundSection
                 pauseSection
             }
-            PrefSection(title: "LyricsX（Mac）連線") {
+            PrefSection(title: "裝置與連線") {
                 LabeledRow("連線方式", info.isUSB ? "USB" : "Wi-Fi")
                 if !info.isUSB { LabeledRow("IP 位址", client.address) }
                 if let current = client.wifiCurrent, !current.isEmpty { LabeledRow("Wi-Fi", current) }
             }
             wifiSection
-            PrefSection(title: "關於") {
+            PrefSection(title: "關於裝置") {
                 LabeledRow("裝置", client.device ?? "—")
                 LabeledRow("識別碼", client.deviceId ?? "—")
                 if let width = client.width, let height = client.height, width > 0 {
                     LabeledRow("解析度", "\(width)×\(height)")
                 }
-                LabeledRow("版本", client.version ?? "—")
+                Caption("更新屏幕韌體需要 USB。")
             }
         }
         .sheet(isPresented: $isAdding) {
@@ -258,12 +277,12 @@ private struct ScreenPage: View {
     }
 
     private var displaySection: some View {
-        PrefSection(title: "本機 · 顯示與分屏") {
+        PrefSection(title: "顯示與分屏") {
             PrefSlider(title: "亮度", value: client.prefs["brightness"] ?? 100, range: 5...100,
                        icons: ("sun.min", "sun.max")) { set("brightness", $0) }
-            Toggle("翻轉畫面（USB 線換邊時用）", isOn: toggle("flipped"))
+            Toggle("翻轉 180°", isOn: toggle("flipped"))
             if client.prefs["dash_layout"] != nil {
-                Picker("基本分屏比例", selection: pref("dash_layout")) {
+                Picker("基本比例", selection: pref("dash_layout")) {
                     ForEach(Array(["單一 App", "並排 1:1", "左寬 2:1", "右寬 1:2"].enumerated()), id: \.offset) { index, name in
                         Text(name).tag(index).disabled(!acceptsLayout(index))
                     }
@@ -274,9 +293,10 @@ private struct ScreenPage: View {
             }
             ForEach(["dash_left", "dash_right"], id: \.self) { key in
                 if client.prefs[key] != nil && (key == "dash_left" || client.prefs["dash_layout"] != 0) {
-                    Picker(key == "dash_right" ? "右區" : ((client.prefs["dash_layout"] ?? 0) == 0 ? "主區" : "左區"), selection: pref(key)) {
-                        ForEach(Array(["時鐘", "Mac 歌詞", "家居控制", "HomePod 歌詞", "家居狀態", "自動家居／歌詞"].enumerated()), id: \.offset) { index, name in
-                            Text(name).tag(index)
+                    Picker(key == "dash_right" ? "右區" : ((client.prefs["dash_layout"] ?? 0) == 0 ? "單一 App" : "左區"), selection: pref(key)) {
+                        let names = ["時鐘", "Mac 歌詞", "家居控制", "HomePod 歌詞", "家居狀態", "自動家居／歌詞"]
+                        ForEach([0, 4, 2, 1, 3, 5], id: \.self) { index in
+                            Text(names[index]).tag(index)
                                 .disabled(!fits(index, in: key, layout: client.prefs["dash_layout"] ?? 0))
                         }
                     }
@@ -294,12 +314,12 @@ private struct ScreenPage: View {
                     ? "分屏搭配『自動家居／歌詞』時生效：閒置將另一側展開全屏，有提醒用 1:1，播歌時放大歌詞側。"
                     : "目前組合未包含自動家居／歌詞")
             }
-            Caption("這些設定存在顯示器上，在顯示器的設定頁也可以改，兩邊會同步。")
+            Caption("設定儲存在屏幕，Mac 和 Home Assistant 會同步顯示。")
         }
     }
 
     private var playingSection: some View {
-        PrefSection(title: "LyricsX · 播放中") {
+        PrefSection(title: "Mac 歌詞") {
             Text("版面樣式")
             // Mac 协议沿用 0 歌词为主、1 大封面。选择器顺序与屏幕和 HomePod 一致。
             LayoutPicker(selection: client.prefs["now_style"] == 1 ? 0 : 1,
@@ -350,7 +370,13 @@ private struct ScreenPage: View {
                 Text("永不").tag(0)
             }
             .fixedSize()
-            Picker("待機時鐘樣式", selection: pref("clock_face")) {
+            Caption("暫停後先顯示封面與時間，再變成待機時鐘。")
+        }
+    }
+
+    private var clockSection: some View {
+        PrefSection(title: "時鐘") {
+            Picker("鐘面", selection: pref("clock_face")) {
                 Text(client.prefs["clock_date"] == nil ? "數字" : "經典數字").tag(0)
                 Text(client.prefs["clock_date"] == nil ? "大字" : "雙格時分").tag(1)
                 if (client.prefs["clock_faces"] ?? 2) >= 4 {
@@ -365,7 +391,7 @@ private struct ScreenPage: View {
                 let palettes = ips
                     ? ["月白原色", "冰川晴藍", "琥珀暖金", "薄荷霧綠", "暮光紫藤", "珊瑚玫瑰", "赭紅夜光", "海鹽青瓷", "苔原橄欖", "香檳沙金"]
                     : ["原色", "薄荷", "琥珀", "紫藤", "晴藍", "玫瑰"]
-                Picker("鐘面顏色", selection: pref(ips ? "clock_palette_v2" : "clock_palette")) {
+                Picker(client.prefs["clock_date"] == nil ? "鐘面配色" : "此鐘面配色", selection: pref(ips ? "clock_palette_v2" : "clock_palette")) {
                     ForEach(Array(palettes.enumerated()), id: \.offset) { index, name in
                         Text(name).tag(index)
                     }
@@ -375,7 +401,7 @@ private struct ScreenPage: View {
                     Toggle("此鐘面顯示日期", isOn: toggle("clock_date"))
                 }
             }
-            Caption("暫停後先顯示封面與時間，再變成待機時鐘。Mac 沒開或沒連線時，顯示器也會當時鐘用。")
+            Caption("時鐘、待機和離線畫面共用這些設定。")
         }
     }
 
